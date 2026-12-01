@@ -387,6 +387,56 @@ assert self.vlm_num_heads == self.action_num_attention_heads, (
 
 ---
 
+## 6.6 本轮修复：P5 joint_mask 改为 3D
+
+**原实现**：mask 为 2D `(dim,)`，在 loss 里 `unsqueeze(1).expand()` 后布尔索引。
+
+**原版证据**（v1 是 2D，但 v2 明确改成了 3D）：
+
+```python
+# data/vla_data/utils.py:611
+chunk_joint_mask = action_joint_mask.unsqueeze(0).repeat(self.chunk_size, 1)   # (chunk, dim)
+
+# modeling_lingbot_vla_v2.py:1291-1300
+assert len(joint_mask.shape) == 3          # 硬断言
+masked_losses = losses * joint_mask        # 逐元素相乘
+loss_vla = masked_losses.sum() / joint_mask.sum().clamp(min=1)   # sum/sum 归一
+```
+
+**修改**：数据侧 `np.tile(jm_1d, (chunk_size, 1))`，loss 改为上游的乘法口径。
+
+**验证**：shape `(B, 50, 55)` 为 3D；固定 noise/time 下与旧口径
+**差异 0.00e+00**（完全等价，只是实现口径与原版对齐）。
+
+> 3D 形式的价值：原版用它支持「逐 chunk 步使用不同 mask」，
+> 为 `loss_type` 带 `"repeat"` 的变体预留接口。robotwin 配置未启用该变体。
+
+## 6.7 全量回归
+
+```bash
+python -m tinyvla2.regression
+```
+
+10 项检查全部通过。其中梯度检查需要按 **MoE 稀疏性** 理解：
+
+- 末层 VLM 输出侧无梯度 —— 原版 loss 只经 expert 路径反传（正常）
+- 部分 MoE 专家在某 batch 无梯度 —— top-k 路由的正常稀疏性（正常）
+
+判据已按这两条语义正确建模，而不是简单要求「所有参数都有梯度」。
+
+## 6.8 仍未解决的（明确标注）
+
+| 项 | 状态 | 原因 |
+|---|---|---|
+| Qwen3-VL-4B 真实头数 | **证据不足** | 缺 model config 实文件 |
+| v2 推理 KV cache | **未实现** | 上游 `flex_cached` 依赖外部 kernel，本机无法验证等价性 |
+| 论文中 MoE/AdaRMSNorm 公式 | **证据不足** | 未逐页核对 PDF |
+
+v1 教学版**已经实现**了 KV cache（见 v1 README 8.6 节，等价性 2.24e-07、
+加速 2.2-2.7x），v2 因依赖外部 kernel 暂未实现，这是两版的差异之一。
+
+---
+
 ## 7. 代码地图：v2 教学版 ↔ 上游 v2
 
 | 教学版 | 上游 v2 | 说明 |

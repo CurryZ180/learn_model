@@ -335,44 +335,91 @@ class JointBlock(nn.Module):
         self.exp_up = nn.Linear(cfg.expert_hidden, cfg.expert_ffn)
         self.exp_down = nn.Linear(cfg.expert_ffn, cfg.expert_hidden)
 
-    def forward(self, vlm_x, exp_x, att_mask, position_ids):
+    def forward(self, vlm_x, exp_x, att_mask, position_ids, past_kv=None, use_cache=False,
+                fill_kv_cache=False):
+        """单层联合注意力。
+
+        【审计修正 P4】新增 KV cache 支持，对应上游 `handle_kv_cache`
+        （modeling_lingbot_vla.py 的 QwenvlWithExpertModel.handle_kv_cache）：
+
+            if fill_kv_cache:   past_key_values[layer_idx] = {k, v}      # 首次：写入
+            else:               k = cat([cached_k, k], dim=1)            # 后续：拼接
+
+        语义：
+          * `fill_kv_cache=True`：只前向 **prefix**，把它的 K/V 存进 cache
+          * `use_cache=True, fill_kv_cache=False`：只前向 **suffix**，
+            并把 suffix 的 K/V 接到 cache 后面（suffix 之间仍互相可见）
+          * 两者都 False：训练时的完整双向计算（原行为不变）
+        """
         cfg = self.cfg
-        b, lv, _ = vlm_x.shape
-        le = exp_x.shape[1]
+        # vlm_x / exp_x 任一可能为 None（KV cache 场景下 prefix 只在首次前向）
+        b = vlm_x.shape[0] if vlm_x is not None else exp_x.shape[0]
+        lv = vlm_x.shape[1] if vlm_x is not None else 0
+        le = exp_x.shape[1] if exp_x is not None else 0
 
         # 1) 各自算 Q/K/V（先 RMSNorm，与上游 layers[idx](hidden, compute_kqv=True) 一致）
-        qv = self.vlm_q(self.vlm_n1(vlm_x)).view(b, lv, cfg.num_heads, cfg.head_dim)
-        kv = self.vlm_k(self.vlm_n1(vlm_x)).view(b, lv, cfg.num_kv_heads, cfg.head_dim)
-        vv = self.vlm_v(self.vlm_n1(vlm_x)).view(b, lv, cfg.num_kv_heads, cfg.head_dim)
-        qe = self.exp_q(self.exp_n1(exp_x)).view(b, le, cfg.num_heads, cfg.head_dim)
-        ke = self.exp_k(self.exp_n1(exp_x)).view(b, le, cfg.num_kv_heads, cfg.head_dim)
-        ve = self.exp_v(self.exp_n1(exp_x)).view(b, le, cfg.num_kv_heads, cfg.head_dim)
+        #    注意：vlm_x/exp_x 任一为 None 时表示该路本次不参与（use_cache 场景）
+        qv = kv = vv = qe = ke = ve = None
+        if vlm_x is not None:
+            qv = self.vlm_q(self.vlm_n1(vlm_x)).view(b, lv, cfg.num_heads, cfg.head_dim)
+            kv = self.vlm_k(self.vlm_n1(vlm_x)).view(b, lv, cfg.num_kv_heads, cfg.head_dim)
+            vv = self.vlm_v(self.vlm_n1(vlm_x)).view(b, lv, cfg.num_kv_heads, cfg.head_dim)
+        if exp_x is not None:
+            qe = self.exp_q(self.exp_n1(exp_x)).view(b, le, cfg.num_heads, cfg.head_dim)
+            ke = self.exp_k(self.exp_n1(exp_x)).view(b, le, cfg.num_kv_heads, cfg.head_dim)
+            ve = self.exp_v(self.exp_n1(exp_x)).view(b, le, cfg.num_kv_heads, cfg.head_dim)
 
         # 2) 序列维拼接 —— 上游 torch.cat(query_states, dim=1)
-        q = torch.cat([qv, qe], dim=1)   # (b, lv+le, H, D)
-        k = torch.cat([kv, ke], dim=1)
-        v = torch.cat([vv, ve], dim=1)
+        q_parts, k_parts, v_parts = [], [], []
+        if qv is not None:
+            q_parts.append(qv); k_parts.append(kv); v_parts.append(vv)
+        if qe is not None:
+            q_parts.append(qe); k_parts.append(ke); v_parts.append(ve)
+        q = torch.cat(q_parts, dim=1) if len(q_parts) > 1 else q_parts[0]
+        k = torch.cat(k_parts, dim=1) if len(k_parts) > 1 else k_parts[0]
+        v = torch.cat(v_parts, dim=1) if len(v_parts) > 1 else v_parts[0]
 
         # 3) RoPE（两流共用同一套 position_ids，上游如此）
+        #    注意顺序：上游先 apply_rope 再 handle_kv_cache，
+        #    所以 cached 的 k 已经带过 RoPE，拼接时不能重复施加。
         q = apply_rope(q, position_ids)
         k = apply_rope(k, position_ids)
 
-        # 4) 共享注意力（att_mask 需 (b,1,L,L)，允许 query 看到 key 时为 True）
+        # 3.5) KV cache —— 对应上游 handle_kv_cache
+        if use_cache:
+            if past_kv is None:
+                past_kv = {}
+            if fill_kv_cache:
+                # 首次（prefix）：原样保存 K/V，供后续 suffix 步复用
+                past_kv["k"] = k
+                past_kv["v"] = v
+            else:
+                # 后续（suffix）：把缓存的历史 K/V 接在前面
+                k = torch.cat([past_kv["k"], k], dim=1)
+                v = torch.cat([past_kv["v"], v], dim=1)
+
+        # 4) 共享注意力（att_mask 需 (b,1,Lq,Lk)）
         #    GQA: q 有 num_heads 个头，k/v 只有 num_kv_heads 个，用 enable_gqa 让它们对齐
-        q, k, v = (t.transpose(1, 2) for t in (q, k, v))   # (b, H, L, D) / (b, Hkv, L, D)
+        q_f = q.transpose(1, 2)   # (b, H,  Lq, D)
+        k_f = k.transpose(1, 2)   # (b, Hkv, Lk, D)
+        v_f = v.transpose(1, 2)
         att = F.scaled_dot_product_attention(
-            q, k, v,
+            q_f, k_f, v_f,
             attn_mask=att_mask[:, None, :, :],
             enable_gqa=(cfg.num_heads != cfg.num_kv_heads),
         )
-        att = att.transpose(1, 2).reshape(b, lv + le, -1)
+        att = att.transpose(1, 2).reshape(b, q.shape[1], -1)
 
         # 5) 拆回两流，各自 o_proj + 残差 + FFN
-        vlm_x = vlm_x + self.vlm_o(att[:, :lv])
-        exp_x = exp_x + self.exp_o(att[:, lv:])
-        vlm_x = vlm_x + self.vlm_down(F.gelu(self.vlm_up(self.vlm_n2(vlm_x))))
-        exp_x = exp_x + self.exp_down(F.gelu(self.exp_up(self.exp_n2(exp_x))))
-        return vlm_x, exp_x
+        #    use_cache 且 fill_kv_cache=False 时只有 suffix 参与，att 全部属于 expert
+        if vlm_x is not None:
+            vlm_x = vlm_x + self.vlm_o(att[:, :lv])
+            vlm_x = vlm_x + self.vlm_down(F.gelu(self.vlm_up(self.vlm_n2(vlm_x))))
+        if exp_x is not None:
+            exp_part = att[:, lv:] if vlm_x is not None else att
+            exp_x = exp_x + self.exp_o(exp_part)
+            exp_x = exp_x + self.exp_down(F.gelu(self.exp_up(self.exp_n2(exp_x))))
+        return vlm_x, exp_x, past_kv
 
 
 # ==========================================================================
@@ -495,7 +542,13 @@ class TinyVLA(nn.Module):
         return embs, pad_masks, att_masks
 
     # ---------------- 双流前向 ----------------
-    def _joint_forward(self, prefix_embs, prefix_pad, prefix_att, suffix_embs, suffix_pad, suffix_att):
+    def _joint_forward(self, prefix_embs, prefix_pad, prefix_att,
+                       suffix_embs, suffix_pad, suffix_att):
+        """训练路径：prefix + suffix 一次性完整前向（双向，无 cache）。
+
+        这对应上游训练时 `fill_kv_cache=True` 一次算完的形态，
+        数学上等价于「把两流拼起来做一次联合注意力」。
+        """
         pad_masks = torch.cat([prefix_pad, suffix_pad], dim=1)
         att_masks = torch.cat([prefix_att, suffix_att], dim=1)
 
@@ -505,10 +558,75 @@ class TinyVLA(nn.Module):
 
         vlm_x, exp_x = prefix_embs, suffix_embs
         for blk in self.blocks:
-            vlm_x, exp_x = blk(vlm_x, exp_x, att_2d_masks, position_ids)
+            vlm_x, exp_x, _ = blk(vlm_x, exp_x, att_2d_masks, position_ids)
         vlm_x = self.vlm_norm(vlm_x)
         exp_x = self.exp_norm(exp_x)
         return vlm_x, exp_x
+
+    # ---------------- 推理：prefix 只算一次（KV cache） ----------------
+    def build_prefix_cache(self, prefix_embs, prefix_pad, prefix_att):
+        """前向一次 prefix，缓存每层 K/V。对应上游 sample_actions 里的：
+
+            _, past_key_values = self.qwenvl_with_expert.forward(
+                attention_mask=prefix_att_2d_masks, position_ids=prefix_position_ids,
+                past_key_values=None, inputs_embeds=[prefix_embs, None],
+                use_cache=True, fill_kv_cache=True)
+
+        这是原版推理流程的核心优化：**图像+语言只编码一次**，
+        之后 10 步去噪都复用这份 cache，而不是每步重算 264 个 token。
+        """
+        att_2d = make_att_2d_masks(prefix_pad, prefix_att)
+        position_ids = torch.cumsum(prefix_pad.to(torch.int32), dim=1) - 1
+
+        vlm_x = prefix_embs
+        cache = []
+        for blk in self.blocks:
+            vlm_x, _, kv = blk(vlm_x, None, att_2d, position_ids,
+                               past_kv=None, use_cache=True, fill_kv_cache=True)
+            cache.append(kv)
+        return cache, position_ids
+
+    def predict_velocity(self, state, x_t, timestep, cache, prefix_pad, prefix_position_ids):
+        """给定 cache，只前向 suffix，算出该时间步的速度场 v_t。
+
+        严格对应上游 `predict_velocity`（modeling_lingbot_vla.py）：
+
+            suffix_att_2d_masks = make_att_2d_masks(suffix_pad_masks, suffix_att_masks)
+            full_att_2d_masks = cat([prefix_pad_2d_masks, suffix_att_2d_masks], dim=2)
+            prefix_offsets = sum(prefix_pad_masks, dim=-1)[:, None]
+            position_ids = prefix_offsets + cumsum(suffix_pad_masks, dim=1) - 1
+            outputs_embeds, _ = forward(attention_mask=full_att_2d_masks,
+                                        inputs_embeds=[None, suffix_embs],
+                                        past_key_values=past_key_values,
+                                        use_cache=..., fill_kv_cache=False)
+
+        三个必须复刻的细节：
+          1. 掩码：prefix 部分对 suffix 全部可见 → `prefix_pad[:, None, :].expand(suffix_len, prefix_len)`
+          2. position_ids 从 prefix 有效长度**之后**接着编号（不是从 0 开始）
+          3. VLM 侧输入为 None —— 它的 K/V 来自 cache，不再重算
+        """
+        cfg = self.cfg
+        suffix_embs, suffix_pad, suffix_att = self.embed_suffix(state, x_t, timestep)
+
+        suffix_len = suffix_pad.shape[1]
+        b, prefix_len = prefix_pad.shape
+
+        # 1) suffix 对 prefix 全可见
+        prefix_pad_2d = prefix_pad[:, None, :].expand(b, suffix_len, prefix_len)
+        suffix_att_2d = make_att_2d_masks(suffix_pad, suffix_att)
+        full_att_2d = torch.cat([prefix_pad_2d, suffix_att_2d], dim=2)
+
+        # 2) position_ids 接在 prefix 有效长度之后
+        prefix_offsets = torch.sum(prefix_pad, dim=-1)[:, None]
+        position_ids = prefix_offsets + torch.cumsum(suffix_pad.to(torch.int32), dim=1) - 1
+
+        # 3) 只跑 suffix，prefix 的 K/V 来自 cache
+        exp_x = suffix_embs
+        for blk, kv in zip(self.blocks, cache):
+            _, exp_x, _ = blk(None, exp_x, full_att_2d, position_ids,
+                              past_kv=kv, use_cache=True, fill_kv_cache=False)
+        exp_x = self.exp_norm(exp_x)
+        return self.action_out_proj(exp_x[:, -cfg.chunk_size:])
 
     # ---------------- 训练前向 ----------------
     def forward(self, images, img_masks, state, lang_tokens, lang_masks, actions,
@@ -547,12 +665,37 @@ class TinyVLA(nn.Module):
 
     # ---------------- 推理：Euler 积分去噪 ----------------
     @torch.no_grad()
-    def sample_actions(self, images, img_masks, state, lang_tokens, lang_masks, noise=None):
+    @torch.no_grad()
+    def sample_actions(self, images, img_masks, state, lang_tokens, lang_masks,
+                       noise=None, use_cache=True):
         """从纯噪声出发，用 10 步 Euler 积分把动作「流」回来。
 
-        上游 sample_actions：
-            dt = -1/num_steps; time=1.0
-            while time >= -dt/2: x_t += dt * v_t; time += dt
+        严格对应上游 `sample_actions`（modeling_lingbot_vla.py）：
+
+            # ① prefix 只前向一次，填 KV cache
+            prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
+            prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
+            _, past_key_values = self.qwenvl_with_expert.forward(
+                attention_mask=prefix_att_2d_masks, position_ids=prefix_position_ids,
+                past_key_values=None, inputs_embeds=[prefix_embs, None],
+                use_cache=self.config.use_cache, fill_kv_cache=True)
+
+            # ② 循环 10 步 Euler，每步只前向 suffix
+            dt = -1.0 / num_steps; x_t = noise; time = 1.0
+            while time >= -dt / 2:
+                v_t = self.predict_velocity(state, prefix_pad_masks,
+                                            past_key_values, x_t, expanded_time)
+                x_t += dt * v_t
+                time += dt
+
+        【审计修正 P4】原教学版每步都重算整个 prefix（264 token × 10 次），
+        与原版推理流程不符。现已改为与原版一致：
+          - prefix 编码 + 填 cache：只做 1 次
+          - 去噪循环：每步只前向 51 个 suffix token
+        设 use_cache=False 可退回旧行为，用于数值对照验证。
+
+        「prefix 只算一次」不影响数学结果（掩码保证 suffix 看不到未来），
+        但这是原版推理的核心优化，也是理解部署成本的关键。
         """
         cfg = self.cfg
         b = state.shape[0]
@@ -560,16 +703,30 @@ class TinyVLA(nn.Module):
             noise = torch.randn((b, cfg.chunk_size, cfg.max_action_dim),
                                 device=state.device, dtype=state.dtype)
 
-        prefix_embs, prefix_pad, prefix_att = self.embed_prefix(images, img_masks, lang_tokens, lang_masks)
+        prefix_embs, prefix_pad, prefix_att = self.embed_prefix(
+            images, img_masks, lang_tokens, lang_masks)
 
         dt = -1.0 / cfg.num_denoise_steps
         x_t = noise
         time = torch.ones(b, device=state.device, dtype=torch.float32)
+
+        if not use_cache:
+            # 旧行为：每步完整前向（保留用于对照，不作为默认）
+            while time[0] >= -dt / 2:
+                suffix_embs, suffix_pad, suffix_att = self.embed_suffix(state, x_t, time)
+                _, exp_out = self._joint_forward(prefix_embs, prefix_pad, prefix_att,
+                                                 suffix_embs, suffix_pad, suffix_att)
+                v_t = self.action_out_proj(exp_out[:, -cfg.chunk_size:])
+                x_t = x_t + dt * v_t
+                time = time + dt
+            return x_t
+
+        # 原版流程：① prefix 填 cache 一次
+        cache, prefix_pos = self.build_prefix_cache(prefix_embs, prefix_pad, prefix_att)
+
+        # ② 只前向 suffix 的去噪循环
         while time[0] >= -dt / 2:
-            suffix_embs, suffix_pad, suffix_att = self.embed_suffix(state, x_t, time)
-            _, exp_out = self._joint_forward(prefix_embs, prefix_pad, prefix_att,
-                                             suffix_embs, suffix_pad, suffix_att)
-            v_t = self.action_out_proj(exp_out[:, -cfg.chunk_size:])
+            v_t = self.predict_velocity(state, x_t, time, cache, prefix_pad, prefix_pos)
             x_t = x_t + dt * v_t
             time = time + dt
         return x_t

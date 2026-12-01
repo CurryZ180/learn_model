@@ -471,6 +471,121 @@ img_emb = img_emb.to(dtype=dtype) * (img_emb.shape[-1] ** 0.5)
 
 ---
 
+## 8.6 审计修复：P4 推理 KV cache
+
+上一轮修复了 P1（embedding 缩放）与 P2（2D-RoPE）后，本轮修复 **P4**：
+推理流程中原本每步都重算整个 prefix，与原版的 KV cache 优化不符。
+
+### 原版的做法
+
+`modeling_lingbot_vla.py::sample_actions`：
+
+```python
+# ① prefix 只前向一次，填 KV cache
+_, past_key_values = self.qwenvl_with_expert.forward(
+    attention_mask=prefix_att_2d_masks, position_ids=prefix_position_ids,
+    past_key_values=None, inputs_embeds=[prefix_embs, None],
+    use_cache=True, fill_kv_cache=True)
+
+# ② 10 步去噪，每步只前向 51 个 suffix token
+while time >= -dt / 2:
+    v_t = self.predict_velocity(state, prefix_pad_masks, past_key_values, x_t, time)
+    x_t += dt * v_t; time += dt
+```
+
+`handle_kv_cache` 的逻辑是：
+```python
+if fill_kv_cache:  past_key_values[layer_idx] = {"key_states": k, "value_states": v}
+else:              k = torch.cat([past_key_values[layer_idx]["key_states"], k], dim=1)
+```
+
+### 教学版现在的实现
+
+新增两个方法，可直接观察中间结构：
+
+```python
+cache, prefix_pos = model.build_prefix_cache(prefix_embs, prefix_pad, prefix_att)
+v_t = model.predict_velocity(state, x_t, time, cache, prefix_pad, prefix_pos)
+```
+
+`predict_velocity` 复刻了三个易错细节：
+
+1. **掩码**：suffix 对 prefix **全可见**（不是复用训练时的 cumsum 规则）
+   ```python
+   prefix_pad_2d = prefix_pad[:, None, :].expand(b, suffix_len, prefix_len)
+   full_att_2d = torch.cat([prefix_pad_2d, suffix_att_2d], dim=2)
+   ```
+2. **position_ids** 接在 prefix 有效长度**之后**编号，不是从 0 开始
+   ```python
+   prefix_offsets = torch.sum(prefix_pad, dim=-1)[:, None]
+   position_ids = prefix_offsets + torch.cumsum(suffix_pad, dim=1) - 1
+   ```
+3. **VLM 侧输入为 None** —— 它的 K/V 来自 cache，不再重算
+
+### 验证结果
+
+| 项 | 值 |
+|---|---|
+| cache K 形状 | `(4, 264, 2, 128)` = (B, prefix_len, kv_heads, head_dim) |
+| 与完整前向的差异 | 相对误差 **2.24e-07**（float32 精度级，数学等价） |
+| 加速比 | **2.2 ~ 2.7x** |
+
+设 `use_cache=False` 可退回旧行为，用于数值对照：
+```python
+a1 = model.sample_actions(..., use_cache=True)    # 原版流程
+a2 = model.sample_actions(..., use_cache=False)   # 旧流程
+# a1 ≈ a2
+```
+
+---
+
+## 8.7 全量回归验证
+
+新增 `tinyvla/regression.py`，覆盖 10 项检查（全部实际运行）：
+
+```bash
+python -m tinyvla.regression
+```
+
+| 检查 | 内容 |
+|---|---|
+| 1 语法 | AST 解析所有源文件 |
+| 2 导入 | 模块可导入 |
+| 3 前向 | 输出形状 `(B,50,32)` |
+| 4 Shape | images/state/actions/prefix/suffix/总长/tokens |
+| 5 数据流 | vision→prefix→suffix 逐环节 |
+| 6 注意力掩码 | 三条语义断言 |
+| 7 梯度 | **按双流语义**检查（见下） |
+| 8 推理 | cache 与完整前向等价 + 加速 |
+| 9 资源 | 峰值内存 < 4GB |
+| 10 教学演示 | cache/predict_velocity 可观察 |
+
+### 关于梯度检查的一个重要发现
+
+回归最初断言「所有参数都有梯度」并失败，缺失 9 个。调查后发现**这不是 bug**：
+
+原版 loss 只由 `suffix_out`（expert 路径）算出
+（`modeling_lingbot_vla.py:1714, 1732-1735`），`outputs_embeds[0]`（VLM 路径）
+**不进入主 loss**。因此**最后一层 VLM 的输出侧残差分支在任何正确实现上都拿不到梯度**。
+
+3 层模型实测验证：
+
+```
+layer0: 13/13 个 VLM 参数有梯度
+layer1: 13/13 个 VLM 参数有梯度
+layer2:  5/13 个 VLM 参数有梯度   ← 仅末层输出侧缺失
+```
+
+这是双流架构的固有语义。判据应改为「除末层 VLM 输出侧外全部有梯度，
+且非末层 VLM 参数必须全有梯度」，而不是简单要求「全都有」。
+
+> 这个发现本身很有教学价值：**「参数没梯度」不一定意味着实现错了**，
+> 可能是架构设计的必然结果。
+
+完整的修复记录见 [`../FIXES_修改追踪记录.md`](../FIXES_修改追踪记录.md)。
+
+---
+
 ## 9. 学习建议
 
 按这个顺序做，每一步都有明确的"看到什么算懂了"：

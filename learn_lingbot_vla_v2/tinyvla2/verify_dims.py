@@ -118,17 +118,24 @@ def main() -> int:
         "state": (cfg.max_state_dim,),
         "actions": (cfg.chunk_size, cfg.max_action_dim),
         "lang_tokens": (cfg.tokenizer_max_length,),
-        "joint_mask": (cfg.max_action_dim,),
+        # 【审计修正 P5】原版 v2 的 joint_mask 是 3D (chunk, dim)，collate 后 (B,chunk,dim)
+        "joint_mask": (cfg.chunk_size, cfg.max_action_dim),
     }
     for k, want in expect.items():
         got = tuple(it[k].shape)
         ok &= check(got == want, f"{k:12s} {got}", "" if got == want else f"期望 {want}")
 
     jm = it["joint_mask"]
-    ok &= check(int(jm.sum()) == cfg.real_action_dim,
-                f"joint_mask True 数 = {int(jm.sum())}", f"应为 {cfg.real_action_dim}")
-    ok &= check(not bool(jm[12]) and not bool(jm[13]), "joint_mask[12:14]=False（arm padding）")
-    ok &= check(bool(jm[14]) and bool(jm[15]), "joint_mask[14:16]=True（effector）")
+    ok &= check(jm.dim() == 2 and jm.shape[0] == cfg.chunk_size,
+                f"joint_mask 形状 {tuple(jm.shape)}",
+                "应为 (chunk, dim) —— 与原版 3D (B,chunk,dim) 对齐（P5）")
+    jm1 = jm[0]   # 单步视图
+    ok &= check(int(jm1.sum()) == cfg.real_action_dim,
+                f"每步 joint_mask True 数 = {int(jm1.sum())}", f"应为 {cfg.real_action_dim}")
+    ok &= check(not bool(jm1[12]) and not bool(jm1[13]), "joint_mask[12:14]=False（arm padding）")
+    ok &= check(bool(jm1[14]) and bool(jm1[15]), "joint_mask[14:16]=True（effector）")
+    ok &= check(bool(jm[:, 12:14].logical_not().all()) and bool(jm[:, 14:16].all()),
+                "各 chunk 步的 mask 一致（原版用 repeat 构造）")
 
     print()
     print("=" * 78)

@@ -299,9 +299,19 @@ class SyntheticVLADatasetV2(Dataset):
         action_pad[:, : cfg.padded_dim] = actions
 
         # ---- joint_mask：只有真实数据位为 True ----
-        jm = np.zeros(cfg.max_action_dim, dtype=bool)
+        # 【审计修正 P5】原版 v2 的 joint_mask 是 **3D** `(chunk, dim)`，
+        # 并在 batch 维扩展为 `(B, chunk, dim)`：
+        #   data/vla_data/utils.py:611
+        #       chunk_joint_mask = action_joint_mask.clone().unsqueeze(0).repeat(chunk_size, 1)
+        #   modeling_lingbot_vla_v2.py:1293
+        #       assert len(joint_mask.shape) == 3
+        # 原教学版用 2D (dim,) 再在 loss 里 expand，数学等价但形状语义不同，
+        # 且原版 3D 形式支持「逐 chunk 步使用不同 mask」（为 loss_type 带 repeat 预留）。
+        # 这里改为与上游一致的 3D。
+        jm_1d = np.zeros(cfg.max_action_dim, dtype=bool)
         for start, n in cfg.joint_layout:
-            jm[start:start + n] = True
+            jm_1d[start:start + n] = True
+        jm = np.tile(jm_1d, (cfg.chunk_size, 1))     # (chunk, dim)
 
         # ---- 图像 ----
         if idx not in self._image_cache:
@@ -314,7 +324,7 @@ class SyntheticVLADatasetV2(Dataset):
             "img_masks": img_masks,
             "state": torch.from_numpy(state_pad),
             "actions": torch.from_numpy(action_pad),
-            "joint_mask": torch.from_numpy(jm),
+            "joint_mask": torch.from_numpy(jm),   # (chunk, dim)，collate 后为 (B, chunk, dim)
             "lang_tokens": lang_tokens[0],
             "lang_masks": lang_masks[0],
         }

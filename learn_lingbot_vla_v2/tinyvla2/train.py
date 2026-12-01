@@ -119,9 +119,20 @@ def compute_loss(model: TinyVLA2, batch: dict, loss_type: str = "l1"):
     )
     jm = batch.get("joint_mask")
     if jm is not None:
-        mask = jm.unsqueeze(1).expand(-1, losses.size(1), -1)
-        losses = losses[mask]
-    return losses.mean(), losses, aux
+        # 【审计修正 P5】严格复刻上游 v2 的 3D 掩码归约
+        # （modeling_lingbot_vla_v2.py:1291-1300）：
+        #     assert len(joint_mask.shape) == 3          # (B, chunk, dim)
+        #     masked_losses = losses * joint_mask
+        #     loss_vla = masked_losses.sum() / joint_mask.sum().clamp(min=1)
+        # 注意是**逐元素相乘**后按有效元素数归一，不是布尔索引后 mean。
+        # 两者在 mask 全为 0/1 时数值相同，但实现口径与原版一致。
+        assert jm.dim() == 3, f"joint_mask 应为 3D (B,chunk,dim)，got {tuple(jm.shape)}"
+        jm = jm.to(losses.dtype)
+        masked = losses * jm
+        loss = masked.sum() / jm.sum().clamp(min=1)
+    else:
+        loss = losses.mean()
+    return loss, losses, aux
 
 
 def moe_load_stats(model: TinyVLA2) -> dict:
@@ -157,7 +168,8 @@ def evaluate(model: TinyVLA2, ds, cfg: TinyVLA2Config, num_batches: int = 4):
         tot_l += loss.item()
         pred = model.sample_actions(batch["images"], batch["img_masks"], batch["state"],
                                     batch["lang_tokens"], batch["lang_masks"])
-        jm = batch["joint_mask"][0].bool()
+        # joint_mask 现在是 3D (B,chunk,dim)；取第 0 步的 2D 视图即可
+        jm = batch["joint_mask"][0, 0].bool()
         tot_e += (pred[:, :, jm] - batch["actions"][:, :, jm]).abs().mean().item()
         n += 1
     model.train()
