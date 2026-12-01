@@ -9,8 +9,9 @@ learn_model/
 ├── README.md                 本文件
 ├── .gitignore
 ├── vla/
-│   ├── lingbot-vla/          LingBot-VLA v1
-│   └── lingbot-vla-v2/       LingBot-VLA v2
+│   ├── lingbot-vla/          LingBot-VLA v1（上游原版）
+│   └── lingbot-vla-v2/       LingBot-VLA v2（上游原版）
+├── learn_lingbot_vla/        ★ 从零读懂 LingBot-VLA 训练流程（CPU 可跑通）
 └── wam/                      预留目录
 ```
 
@@ -20,6 +21,29 @@ learn_model/
 | --- | --- | --- |
 | `vla/lingbot-vla` | https://github.com/Robbyant/lingbot-vla | LingBot-VLA v1，务实的视觉-语言-动作基础模型 |
 | `vla/lingbot-vla-v2` | https://github.com/Robbyant/lingbot-vla-v2 | LingBot-VLA v2 |
+| [`learn_lingbot_vla`](learn_lingbot_vla/README.md) | 本项目原创 | 无 GPU 也能跑通的原理教学版 |
+
+### learn_lingbot_vla 是什么
+
+上面两个 `vla/` 下的仓库是**上游原版**，需要 8×A100 和几十 GB 数据才能跑。
+[`learn_lingbot_vla`](learn_lingbot_vla/README.md) 是一个**同构缩小版**：
+
+- **数据维度与上游完全一致**：224×224 图像、patch 14、spatial merge 2 →
+  每相机 64 token、3 相机共 192 token、语言 72、prefix 264、chunk 50、
+  suffix 51、序列总长 315、max_state_dim/max_action_dim 32、去噪 10 步
+- **原理完全一致**：flow matching（`x_t = t·noise + (1-t)·a`，`u_t = noise - a`）、
+  VLM + action expert 双流联合注意力、π0 式注意力掩码
+- **模型可缩放**：8.75M 参数，CPU 上约 1.2 秒/步，几分钟就能看到 loss 下降
+- 附带 `verify_dims.py`（维度自检）和 `overfit_check.py`（实现正确性三级判据）
+
+```bash
+cd learn_lingbot_vla
+python -m tinyvla.verify_dims      # 先跑这个，确认维度契约
+./run_all.sh --quick               # 一键跑通（约 3 分钟）
+```
+
+详见 [learn_lingbot_vla/README.md](learn_lingbot_vla/README.md)，
+其中「踩坑记录」一节记录了复刻过程中真实遇到的 5 个问题。
 
 两个子项目都以 **git subtree** 方式合入本仓库（`--prefix=vla/lingbot-vla`、
 `--prefix=vla/lingbot-vla-v2`），因此**保留了各自上游的完整提交历史**：可以直接用

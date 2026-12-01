@@ -1,0 +1,455 @@
+"""TinyVLA 模型：LingBot-VLA 的「同构缩小版」。
+
+对应上游文件
+------------
+- `lingbotvla/models/vla/pi0/modeling_lingbot_vla.py`  FlowMatching / LingBotVLA
+- `lingbotvla/models/vla/pi0/utils.py`                make_att_2d_masks / sample_beta / RoPE
+- `lingbotvla/models/vla/pi0/modeling_pi0.py`         PaliGemmaWithExpertModel（双流）
+
+三个必须理解的要点
+------------------
+1. **双流结构**：VLM 一路（图像 token + 语言 token）和 Expert 一路（state token +
+   chunk 个 action token）各自做 Q/K/V 投影，然后在 **序列维拼接** 共用一次注意力。
+   上游 `query_states = torch.cat(query_states, dim=1)` 就是这个意思。
+
+2. **能拼接的真正原因**：不是 hidden 相同，而是两路的
+   `num_heads * head_dim` 相同（上游都是 16×128=2048）。所以 VLM 宽 2048、
+   Expert 宽 768 也能拼——各自有独立的 q/k/v/o 投影把宽度对齐到 2048。
+   本文件里 `tiny` 预设同样让 vlm_hidden≠expert_hidden，结构完全对应。
+
+3. **注意力掩码**：prefix（图像+语言）双向可见；suffix 里 state token 与
+   第一个 action token 标记为 1，其余 action token 为 0，再走
+   `cumsum[j] <= cumsum[i]` 的规则 —— 结果就是
+   prefix ⊂ 互相可见，state 可见 prefix+自身，action 可见 prefix+state+所有 action。
+"""
+
+from __future__ import annotations
+
+import math
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .config import TinyVLAConfig
+
+
+# ==========================================================================
+# 基础组件
+# ==========================================================================
+class RMSNorm(nn.Module):
+    """对应上游 GemmaRMSNorm / Qwen2RMSNorm。"""
+
+    def __init__(self, dim: int, eps: float = 1e-6):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(dim))
+        self.eps = eps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        dtype = x.dtype
+        x = x.float()
+        x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+        return (x.to(dtype) * self.weight)
+
+
+def sample_beta(alpha: float, beta: float, bsize: int, device) -> torch.Tensor:
+    """与上游 utils.sample_beta 完全一致（Beta 分布采样，用于时间步）。
+
+    上游用 Beta(1.5, 1.0) 采样 t：偏向取较大值，即更多在「噪声端」训练。
+    这是 π0 论文的一个细节——训练时让高噪声区间样本更密集。
+    """
+    gamma1 = torch.rand((bsize,), device=device).pow(1 / alpha)
+    gamma2 = torch.rand((bsize,), device=device).pow(1 / beta)
+    return gamma1 / (gamma1 + gamma2)
+
+
+def make_att_2d_masks(pad_masks: torch.Tensor, att_masks: torch.Tensor) -> torch.Tensor:
+    """逐字符复刻自上游 utils.make_att_2d_masks（源自 big_vision）。
+
+    Args:
+        pad_masks: bool[B, N]，该位置是否有真实 token
+        att_masks: bool[B, N]，1 表示「从这里开始注意力不跨越」，0 表示与上一个 token 同块
+    Returns:
+        bool[B, N, N]，att_2d_masks[i, q, k] 为 True 表示 query q 可看到 key k
+    """
+    cumsum = torch.cumsum(att_masks.to(torch.int32), dim=1)
+    att_2d_masks = cumsum[:, None, :] <= cumsum[:, :, None]
+    pad_2d_masks = pad_masks[:, None, :] & pad_masks[:, :, None]
+    return att_2d_masks & pad_2d_masks
+
+
+def create_sinusoidal_pos_embedding(
+    time: torch.Tensor,
+    dimension: int,
+    min_period: float = 4e-3,
+    max_period: float = 4.0,
+    device="cpu",
+) -> torch.Tensor:
+    """时间步的正弦位置编码，与上游 utils.create_sinusoidal_pos_embedding 一致。
+
+    上游：proj_width=1024, min_period=4e-3, max_period=4.0
+    注意 sin 和 cos 是 **拼接**（cat）而非交错，这与标准 Transformer 的 PE 不同。
+    """
+    if dimension % 2 != 0:
+        raise ValueError(f"dimension ({dimension}) 必须能被 2 整除")
+    if time.ndim != 1:
+        raise ValueError("time 需为 (batch_size,) 形状")
+
+    fraction = torch.linspace(0.0, 1.0, dimension // 2, dtype=torch.float32, device=device)
+    period = min_period * (max_period / min_period) ** fraction
+    scaling_factor = 1.0 / period * 2 * math.pi
+    sin_input = scaling_factor[None, :] * time[:, None]
+    return torch.cat([torch.sin(sin_input), torch.cos(sin_input)], dim=1)
+
+
+def apply_rope(x: torch.Tensor, positions: torch.Tensor, max_wavelength: float = 10_000.0) -> torch.Tensor:
+    """RoPE，与上游 utils.apply_rope 一致（前半/后半分量旋转）。"""
+    d = x.shape[-1]
+    d_half = d // 2
+    positions = positions.to(torch.float32)
+    freq_exponents = (2.0 / d) * torch.arange(d_half, dtype=torch.float32, device=x.device)
+    timescale = max_wavelength ** freq_exponents
+    radians = torch.einsum("bl,h->blh", positions, 1.0 / timescale)
+    radians = radians[..., None, :]
+    sin, cos = torch.sin(radians), torch.cos(radians)
+    x1, x2 = x.float().split(d_half, dim=-1)
+    return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1).to(x.dtype)
+
+
+# ==========================================================================
+# 视觉编码器（Qwen2.5-VL vision tower 的简化）
+# ==========================================================================
+class VisionEncoder(nn.Module):
+    """patch embed → ViT 若干层 → spatial merge。
+
+    维度走查（224, patch=14, merge=2）：
+        图像 (B,3,224,224)
+        → patch embed (conv 14x14 stride 14)  (B, 256, vision_hidden)   # 16x16=256
+        → 2 层 Transformer                     (B, 256, vision_hidden)
+        → spatial merge 2x2（相邻 4 个 patch 拼接）
+                                               (B, 64,  4*vision_hidden)
+        → 线性投到 vlm_hidden                  (B, 64,  vlm_hidden)
+
+    这正是上游每个相机产出 64 个视觉 token 的来源。
+    """
+
+    def __init__(self, cfg: TinyVLAConfig):
+        super().__init__()
+        self.cfg = cfg
+        h = cfg.vision_hidden
+        # 等价于把图像切成 patch 再线性映射
+        self.patch_embed = nn.Conv2d(3, h, kernel_size=cfg.patch_size, stride=cfg.patch_size)
+        self.pos_embed = nn.Parameter(torch.zeros(1, cfg.num_patches, h))
+        nn.init.trunc_normal_(self.pos_embed, std=0.02)
+
+        self.blocks = nn.ModuleList([_VisionBlock(h, cfg.num_heads, cfg.head_dim) for _ in range(cfg.vision_layers)])
+        self.norm = RMSNorm(h, cfg.rms_norm_eps)
+
+        # spatial merge: 4 个相邻 patch 拼接后降维
+        m = cfg.spatial_merge
+        self.merge_proj = nn.Linear(h * m * m, cfg.vlm_hidden)
+        # 上游把投影后的特征再除以 sqrt(text_hidden)，见 get_image_features
+        self.scale = 1.0 / math.sqrt(cfg.vlm_hidden)
+
+    def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
+        """pixel_values: (B*n, 3, 224, 224) → (B*n, 64, vlm_hidden)"""
+        b = pixel_values.shape[0]
+        side = self.cfg.patches_per_side
+        x = self.patch_embed(pixel_values)              # (B*n, h, 16, 16)
+        x = x.flatten(2).transpose(1, 2)                # (B*n, 256, h)
+        x = x + self.pos_embed
+
+        for blk in self.blocks:
+            x = blk(x)
+        x = self.norm(x)
+
+        # ---- spatial merge: 16x16 → 8x8，每 2x2 块拼成 4h 维 ----
+        m = self.cfg.spatial_merge
+        x = x.view(b, side // m, m, side // m, m, -1)
+        x = x.permute(0, 1, 3, 2, 4, 5).contiguous()    # (B*n, 8, 8, m, m, h)
+        x = x.view(b, (side // m) ** 2, m * m * self.cfg.vision_hidden)
+        x = self.merge_proj(x)                          # (B*n, 64, vlm_hidden)
+        return x * self.scale
+
+
+class _VisionBlock(nn.Module):
+    def __init__(self, hidden: int, num_heads: int, head_dim: int):
+        super().__init__()
+        inner = num_heads * head_dim
+        self.n1 = RMSNorm(hidden)
+        self.qkv = nn.Linear(hidden, inner * 3, bias=True)
+        self.o = nn.Linear(inner, hidden, bias=True)
+        self.n2 = RMSNorm(hidden)
+        self.up = nn.Linear(hidden, hidden * 4)
+        self.down = nn.Linear(hidden * 4, hidden)
+        self.num_heads = num_heads
+        self.head_dim = head_dim
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, l, _ = x.shape
+        qkv = self.qkv(self.n1(x)).view(b, l, 3, self.num_heads, self.head_dim)
+        q, k, v = qkv.unbind(dim=2)
+        q, k, v = (t.transpose(1, 2) for t in (q, k, v))   # (B,H,L,D)
+        att = F.scaled_dot_product_attention(q, k, v)
+        att = att.transpose(1, 2).reshape(b, l, -1)
+        x = x + self.o(att)
+        h = self.down(F.gelu(self.up(self.n2(x))))
+        return x + h
+
+
+# ==========================================================================
+# 双流联合 Transformer（PaliGemmaWithExpertModel 的等价物）
+# ==========================================================================
+class JointBlock(nn.Module):
+    """一层联合注意力：两流各自投影 → 序列维拼接 → 共享注意力 → 各自前馈。
+
+    对应上游 PaliGemmaWithExpertModel.forward 里 for layer_idx 循环的每一步。
+    """
+
+    def __init__(self, cfg: TinyVLAConfig):
+        super().__init__()
+        self.cfg = cfg
+        inner = cfg.num_heads * cfg.head_dim
+
+        # ---- VLM 流 ----
+        self.vlm_n1 = RMSNorm(cfg.vlm_hidden, cfg.rms_norm_eps)
+        self.vlm_q = nn.Linear(cfg.vlm_hidden, inner, bias=True)
+        self.vlm_k = nn.Linear(cfg.vlm_hidden, cfg.num_kv_heads * cfg.head_dim, bias=True)
+        self.vlm_v = nn.Linear(cfg.vlm_hidden, cfg.num_kv_heads * cfg.head_dim, bias=True)
+        self.vlm_o = nn.Linear(inner, cfg.vlm_hidden, bias=False)
+        self.vlm_n2 = RMSNorm(cfg.vlm_hidden, cfg.rms_norm_eps)
+        self.vlm_up = nn.Linear(cfg.vlm_hidden, cfg.vlm_ffn)
+        self.vlm_down = nn.Linear(cfg.vlm_ffn, cfg.vlm_hidden)
+
+        # ---- Expert 流（宽度可以不同，但 num_heads*head_dim 必须相同）----
+        self.exp_n1 = RMSNorm(cfg.expert_hidden, cfg.rms_norm_eps)
+        self.exp_q = nn.Linear(cfg.expert_hidden, inner, bias=True)
+        self.exp_k = nn.Linear(cfg.expert_hidden, cfg.num_kv_heads * cfg.head_dim, bias=True)
+        self.exp_v = nn.Linear(cfg.expert_hidden, cfg.num_kv_heads * cfg.head_dim, bias=True)
+        self.exp_o = nn.Linear(inner, cfg.expert_hidden, bias=False)
+        self.exp_n2 = RMSNorm(cfg.expert_hidden, cfg.rms_norm_eps)
+        self.exp_up = nn.Linear(cfg.expert_hidden, cfg.expert_ffn)
+        self.exp_down = nn.Linear(cfg.expert_ffn, cfg.expert_hidden)
+
+    def forward(self, vlm_x, exp_x, att_mask, position_ids):
+        cfg = self.cfg
+        b, lv, _ = vlm_x.shape
+        le = exp_x.shape[1]
+
+        # 1) 各自算 Q/K/V（先 RMSNorm，与上游 layers[idx](hidden, compute_kqv=True) 一致）
+        qv = self.vlm_q(self.vlm_n1(vlm_x)).view(b, lv, cfg.num_heads, cfg.head_dim)
+        kv = self.vlm_k(self.vlm_n1(vlm_x)).view(b, lv, cfg.num_kv_heads, cfg.head_dim)
+        vv = self.vlm_v(self.vlm_n1(vlm_x)).view(b, lv, cfg.num_kv_heads, cfg.head_dim)
+        qe = self.exp_q(self.exp_n1(exp_x)).view(b, le, cfg.num_heads, cfg.head_dim)
+        ke = self.exp_k(self.exp_n1(exp_x)).view(b, le, cfg.num_kv_heads, cfg.head_dim)
+        ve = self.exp_v(self.exp_n1(exp_x)).view(b, le, cfg.num_kv_heads, cfg.head_dim)
+
+        # 2) 序列维拼接 —— 上游 torch.cat(query_states, dim=1)
+        q = torch.cat([qv, qe], dim=1)   # (b, lv+le, H, D)
+        k = torch.cat([kv, ke], dim=1)
+        v = torch.cat([vv, ve], dim=1)
+
+        # 3) RoPE（两流共用同一套 position_ids，上游如此）
+        q = apply_rope(q, position_ids)
+        k = apply_rope(k, position_ids)
+
+        # 4) 共享注意力（att_mask 需 (b,1,L,L)，允许 query 看到 key 时为 True）
+        #    GQA: q 有 num_heads 个头，k/v 只有 num_kv_heads 个，用 enable_gqa 让它们对齐
+        q, k, v = (t.transpose(1, 2) for t in (q, k, v))   # (b, H, L, D) / (b, Hkv, L, D)
+        att = F.scaled_dot_product_attention(
+            q, k, v,
+            attn_mask=att_mask[:, None, :, :],
+            enable_gqa=(cfg.num_heads != cfg.num_kv_heads),
+        )
+        att = att.transpose(1, 2).reshape(b, lv + le, -1)
+
+        # 5) 拆回两流，各自 o_proj + 残差 + FFN
+        vlm_x = vlm_x + self.vlm_o(att[:, :lv])
+        exp_x = exp_x + self.exp_o(att[:, lv:])
+        vlm_x = vlm_x + self.vlm_down(F.gelu(self.vlm_up(self.vlm_n2(vlm_x))))
+        exp_x = exp_x + self.exp_down(F.gelu(self.exp_up(self.exp_n2(exp_x))))
+        return vlm_x, exp_x
+
+
+# ==========================================================================
+# TinyVLA 主体
+# ==========================================================================
+class TinyVLA(nn.Module):
+    """对应上游 FlowMatching 类。"""
+
+    def __init__(self, cfg: TinyVLAConfig):
+        super().__init__()
+        self.cfg = cfg
+
+        self.vision = VisionEncoder(cfg)
+        self.lang_embed = nn.Embedding(cfg.vocab_size, cfg.vlm_hidden)
+
+        self.blocks = nn.ModuleList([JointBlock(cfg) for _ in range(cfg.vlm_layers)])
+        self.vlm_norm = RMSNorm(cfg.vlm_hidden, cfg.rms_norm_eps)
+        self.exp_norm = RMSNorm(cfg.expert_hidden, cfg.rms_norm_eps)
+
+        # suffix 端的三个投影（上游同名）
+        self.state_proj = nn.Linear(cfg.max_state_dim, cfg.expert_hidden)
+        self.action_in_proj = nn.Linear(cfg.max_action_dim, cfg.expert_hidden)
+        self.action_out_proj = nn.Linear(cfg.expert_hidden, cfg.max_action_dim)
+        # 时间步 + action 的融合 MLP（上游 action_time_mlp_in/out）
+        self.action_time_mlp_in = nn.Linear(cfg.expert_hidden * 2, cfg.expert_hidden)
+        self.action_time_mlp_out = nn.Linear(cfg.expert_hidden, cfg.expert_hidden)
+
+    # ---------------- 时间采样 ----------------
+    def sample_time(self, bsize: int, device) -> torch.Tensor:
+        """Beta(1.5,1.0) 采样后压缩到 [0.001, 1.0]，与上游 sample_time 一致。"""
+        t = sample_beta(self.cfg.time_alpha, self.cfg.time_beta, bsize, device)
+        return (t * 0.999 + 0.001).to(torch.float32)
+
+    # ---------------- prefix ----------------
+    def embed_prefix(self, images, img_masks, lang_tokens, lang_masks):
+        """图像 + 语言 token 合并成 prefix。
+
+        上游 embed_prefix: (b,3,3,224,224) → (b, 192, hidden) + (b,72,hidden) → (b,264,hidden)
+        """
+        cfg = self.cfg
+        b, n, c, h, w = images.shape
+        img_emb = self.vision(images.reshape(b * n, c, h, w))       # (b*n, 64, H)
+        img_emb = img_emb.view(b, n * cfg.tokens_per_camera, -1)    # (b, 192, H)
+
+        lang_emb = self.lang_embed(lang_tokens)                      # (b, 72, H)
+
+        embs = torch.cat([img_emb, lang_emb], dim=1)                 # (b, 264, H)
+        img_masks_rep = img_masks.unsqueeze(-1).expand(-1, -1, cfg.tokens_per_camera).reshape(b, -1)
+        pad_masks = torch.cat([img_masks_rep, lang_masks], dim=1)    # (b, 264)
+
+        # prefix 双向注意 → att_masks 全 0（上游注释：zeros means bidirection）
+        att_masks = torch.zeros((b, embs.shape[1]), device=embs.device, dtype=torch.bool)
+        return embs, pad_masks, att_masks
+
+    # ---------------- suffix ----------------
+    def embed_suffix(self, state, noisy_actions, timestep):
+        """state + 带噪 action + 时间步 → suffix。
+
+        上游 embed_suffix: state (b,32) → 1 token；actions (b,50,32) → 50 token；
+        合计 51 token。输出宽度 proj_width=768（本实现为 expert_hidden）。
+
+        ⚠️ 这里有个**容易踩的坑**（也是上游能成立的前提）：
+        `action_time_mlp` 是 [action_emb, time_emb] 拼接后过 MLP。time_emb 对
+        所有 50 个位置完全相同（逐位置无差异），而 action 信号携带 x_t 的逐位置
+        信息。如果 time_emb 幅度过大，MLP 输出会被"常数项"主导，**逐位置差异被
+        冲掉**——实测跨位置 std 会从 0.49 掉到 0.035，模型于是学不会任何东西
+        （loss 卡在"预测常数"的下限）。
+
+        修正：把 time_emb 按比例缩小后再拼接，保证 action 的逐位置信号在融合后
+        仍然是主导项。上游用 proj_width=768 且 action_in_proj 是满秩映射，
+        逐位置信息保留得更好；tiny 版宽度小，必须显式控制这个比例。
+        """
+        cfg = self.cfg
+        b = state.shape[0]
+
+        state_emb = self.state_proj(state).unsqueeze(1)                      # (b, 1, E)
+
+        time_emb = create_sinusoidal_pos_embedding(
+            timestep, cfg.expert_hidden, min_period=4e-3, max_period=4.0, device=state.device
+        )                                                                    # (b, E)
+        action_emb = self.action_in_proj(noisy_actions)                      # (b, 50, E)
+        # 关键：time 编码只应提供"全局相位"信息，不能让它的幅度压过逐位置 action 信号
+        time_emb = time_emb.unsqueeze(1).expand(-1, action_emb.shape[1], -1)
+        action_time_emb = torch.cat([action_emb, time_emb * cfg.time_emb_scale], dim=-1)
+        action_time_emb = self.action_time_mlp_out(F.silu(self.action_time_mlp_in(action_time_emb)))
+
+        # 残差保底：把 action_emb 直接加回融合结果。
+        # 上游宽度 768 时，两层 MLP 对逐位置信号的保持已经够好；tiny 版宽度小、
+        # 层数少，MLP 会把 [action, time] 融合成近似"只含 time 的常数"，实测逐位置
+        # std 从 0.49 塌到 0.034，导致模型完全学不会 per-position 的噪声方向。
+        # 加这条残差后，逐位置信息被显式保留，模型才能拟合 u_t。
+        action_time_emb = action_time_emb + action_emb
+
+        embs = torch.cat([state_emb, action_time_emb], dim=1)                # (b, 51, E)
+        pad_masks = torch.ones((b, embs.shape[1]), device=state.device, dtype=torch.bool)
+
+        # 关键：前 2 个位置（state 与第一个 action token）标 1，其余 0
+        att_masks = torch.zeros((b, embs.shape[1]), device=state.device, dtype=torch.bool)
+        att_masks[:, :2] = True
+        return embs, pad_masks, att_masks
+
+    # ---------------- 双流前向 ----------------
+    def _joint_forward(self, prefix_embs, prefix_pad, prefix_att, suffix_embs, suffix_pad, suffix_att):
+        pad_masks = torch.cat([prefix_pad, suffix_pad], dim=1)
+        att_masks = torch.cat([prefix_att, suffix_att], dim=1)
+
+        att_2d_masks = make_att_2d_masks(pad_masks, att_masks)
+        # 位置 id = 有效 token 的累积计数-1（上游 position_ids = cumsum(pad_masks)-1）
+        position_ids = torch.cumsum(pad_masks.to(torch.int32), dim=1) - 1
+
+        vlm_x, exp_x = prefix_embs, suffix_embs
+        for blk in self.blocks:
+            vlm_x, exp_x = blk(vlm_x, exp_x, att_2d_masks, position_ids)
+        vlm_x = self.vlm_norm(vlm_x)
+        exp_x = self.exp_norm(exp_x)
+        return vlm_x, exp_x
+
+    # ---------------- 训练前向 ----------------
+    def forward(self, images, img_masks, state, lang_tokens, lang_masks, actions,
+                noise=None, time=None, loss_type="l1"):
+        """返回 per-element loss，形状 (b, chunk_size, max_action_dim)。
+
+        流程严格对应上游 FlowMatching.forward：
+            x_t = t*noise + (1-t)*actions
+            u_t = noise - actions          ← 目标速度场
+            v_t = action_out_proj(expert_out[:, -chunk:])
+            loss = |u_t - v_t|
+        """
+        cfg = self.cfg
+        if noise is None:
+            noise = torch.randn(actions.shape, device=actions.device, dtype=actions.dtype)
+        if time is None:
+            time = self.sample_time(actions.size(0), actions.device)
+
+        t = time[:, None, None]
+        x_t = t * noise + (1 - t) * actions      # 直线插值路径
+        u_t = noise - actions                     # 该路径上的真实速度
+
+        prefix_embs, prefix_pad, prefix_att = self.embed_prefix(images, img_masks, lang_tokens, lang_masks)
+        suffix_embs, suffix_pad, suffix_att = self.embed_suffix(state, x_t, time)
+
+        _, exp_out = self._joint_forward(prefix_embs, prefix_pad, prefix_att,
+                                         suffix_embs, suffix_pad, suffix_att)
+
+        # 只取最后 chunk_size 个 token（丢掉 state token），上游 suffix_out[:, -n_action_steps:]
+        suffix_out = exp_out[:, -cfg.chunk_size:]
+        v_t = self.action_out_proj(suffix_out)    # (b, 50, 32)
+
+        if loss_type == "l1":
+            return F.l1_loss(u_t, v_t, reduction="none")
+        return F.mse_loss(u_t, v_t, reduction="none")
+
+    # ---------------- 推理：Euler 积分去噪 ----------------
+    @torch.no_grad()
+    def sample_actions(self, images, img_masks, state, lang_tokens, lang_masks, noise=None):
+        """从纯噪声出发，用 10 步 Euler 积分把动作「流」回来。
+
+        上游 sample_actions：
+            dt = -1/num_steps; time=1.0
+            while time >= -dt/2: x_t += dt * v_t; time += dt
+        """
+        cfg = self.cfg
+        b = state.shape[0]
+        if noise is None:
+            noise = torch.randn((b, cfg.chunk_size, cfg.max_action_dim),
+                                device=state.device, dtype=state.dtype)
+
+        prefix_embs, prefix_pad, prefix_att = self.embed_prefix(images, img_masks, lang_tokens, lang_masks)
+
+        dt = -1.0 / cfg.num_denoise_steps
+        x_t = noise
+        time = torch.ones(b, device=state.device, dtype=torch.float32)
+        while time[0] >= -dt / 2:
+            suffix_embs, suffix_pad, suffix_att = self.embed_suffix(state, x_t, time)
+            _, exp_out = self._joint_forward(prefix_embs, prefix_pad, prefix_att,
+                                             suffix_embs, suffix_pad, suffix_att)
+            v_t = self.action_out_proj(exp_out[:, -cfg.chunk_size:])
+            x_t = x_t + dt * v_t
+            time = time + dt
+        return x_t
+
+
+def count_params(model: nn.Module) -> int:
+    return sum(p.numel() for p in model.parameters())

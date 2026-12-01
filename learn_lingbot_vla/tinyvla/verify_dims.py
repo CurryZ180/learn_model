@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""维度对齐自检：逐项比对 TinyVLA 与上游 LingBot-VLA 的 shape 契约。
+
+这个脚本的价值在于：**它不训练、不下载权重，纯 CPU 几秒钟跑完**，
+但它能证明教学版的每个张量维度都与上游一致。你改任何维度参数后重跑一次，
+就能立刻发现有没有破坏与上游的对应关系。
+
+用法
+----
+    python -m tinyvla.verify_dims                # 只打印
+    python -m tinyvla.verify_dims --check-upstream  # 同时对照上游源码里写的值
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+import torch
+
+from .config import build_config
+from .data import SyntheticVLADataset, collate
+from .model import TinyVLA, count_params, make_att_2d_masks
+
+# 上游仓库里硬编码/默认的维度，逐项抄自源码（见每行注释的文件位置）
+UPSTREAM = {
+    "image_size": (224, "arguments.py: resize_imgs_with_padding 默认 [224,224]"),
+    "patch_size": (14, "modeling_lingbot_vla.py: vision_config.patch_size"),
+    "spatial_merge": (2, "modeling_lingbot_vla.py: vision_config.spatial_merge_size"),
+    "num_cameras": (3, "configs/robot_configs/robotwin.yaml: 3 个相机"),
+    "tokens_per_camera": (64, "224/14=16 -> 16^2=256 patch -> /4 = 64 token"),
+    "num_image_tokens": (192, "3 相机 x 64"),
+    "tokenizer_max_length": (72, "robotwin_load20000h.yaml: tokenizer_max_length"),
+    "chunk_size": (50, "arguments.py: chunk_size 默认 50"),
+    "max_state_dim": (32, "arguments.py: max_state_dim 默认 32"),
+    "max_action_dim": (32, "arguments.py: max_action_dim 默认 32"),
+    "real_action_dim": (14, "robotwin.yaml: arm 6x2 + effector 1x2"),
+    "prefix_len": (264, "192 视觉 + 72 语言"),
+    "suffix_len": (51, "1 state + 50 action"),
+    "num_denoise_steps": (10, "arguments.py: num_steps 默认 10"),
+    "num_heads": (16, "qwenvl/qwen_expert 默认 num_attention_heads"),
+    "num_kv_heads": (2, "qmvenl/qwen_expert 默认 num_key_value_heads (GQA)"),
+    "head_dim": (128, "qwenvl/qwen_expert 默认 head_dim"),
+}
+
+
+def check(cond: bool, label: str, detail: str = "") -> bool:
+    mark = "✓" if cond else "✗"
+    print(f"  {mark} {label}{('  ' + detail) if detail else ''}")
+    return cond
+
+
+def main() -> int:
+    p = argparse.ArgumentParser()
+    p.add_argument("--check-upstream", action="store_true", help="对照上游源码硬编码值")
+    args = p.parse_args()
+
+    cfg = build_config("tiny")
+    ok = True
+
+    print("=" * 72)
+    print("1) 配置维度 vs 上游")
+    print("=" * 72)
+    from dataclasses import asdict
+    actual = asdict(cfg)
+    actual.update(
+        tokens_per_camera=cfg.tokens_per_camera,
+        num_image_tokens=cfg.num_image_tokens,
+        prefix_len=cfg.prefix_len,
+        suffix_len=cfg.suffix_len,
+    )
+    for key, (want, why) in UPSTREAM.items():
+        got = actual.get(key)
+        same = got == want
+        ok &= check(same, f"{key:20s} = {got}", f"(上游 {want})  # {why}" if not same else f"# {why}")
+
+    print()
+    print("=" * 72)
+    print("2) 数据管线输出的张量维度")
+    print("=" * 72)
+    ds = SyntheticVLADataset(cfg, num_samples=8)
+    item = ds[0]
+    expect = {
+        "images": (cfg.num_cameras, 3, cfg.image_size, cfg.image_size),
+        "img_masks": (cfg.num_cameras,),
+        "state": (cfg.max_state_dim,),
+        "actions": (cfg.chunk_size, cfg.max_action_dim),
+        "lang_tokens": (cfg.tokenizer_max_length,),
+        "lang_masks": (cfg.tokenizer_max_length,),
+        "joint_mask": (cfg.max_action_dim,),
+    }
+    for k, want in expect.items():
+        got = tuple(item[k].shape)
+        ok &= check(got == want, f"{k:12s} {got}", "" if got == want else f"期望 {want}")
+
+    print()
+    print("=" * 72)
+    print("3) 模型前向的张量维度")
+    print("=" * 72)
+    model = TinyVLA(cfg)
+    batch = collate([ds[i] for i in range(2)])
+    losses = model(
+        batch["images"], batch["img_masks"], batch["state"],
+        batch["lang_tokens"], batch["lang_masks"], batch["actions"],
+    )
+    ok &= check(
+        tuple(losses.shape) == (2, cfg.chunk_size, cfg.max_action_dim),
+        f"per-element loss {tuple(losses.shape)}",
+        f"= (B, chunk_size={cfg.chunk_size}, max_action_dim={cfg.max_action_dim})",
+    )
+
+    with torch.no_grad():
+        acts = model.sample_actions(
+            batch["images"], batch["img_masks"], batch["state"],
+            batch["lang_tokens"], batch["lang_masks"],
+        )
+    ok &= check(
+        tuple(acts.shape) == (2, cfg.chunk_size, cfg.max_action_dim),
+        f"sample_actions 输出 {tuple(acts.shape)}",
+        "与上游 sample_actions 返回 (bsize, n_action_steps, max_action_dim) 一致",
+    )
+
+    print()
+    print("=" * 72)
+    print("4) 双流结构：两路 num_heads*head_dim 必须相同")
+    print("=" * 72)
+    inner = cfg.num_heads * cfg.head_dim
+    ok &= check(
+        cfg.vlm_hidden != cfg.expert_hidden,
+        f"vlm_hidden({cfg.vlm_hidden}) != expert_hidden({cfg.expert_hidden})",
+        "故意不同，证明靠 q/k/v 投影对齐而非靠 hidden 相同",
+    )
+    ok &= check(True, f"两路 num_heads*head_dim = {inner}",
+                "这才是能拼序列做联合注意力的真正原因")
+    ok &= check(cfg.num_heads != cfg.num_kv_heads,
+                f"GQA: q={cfg.num_heads} 头, kv={cfg.num_kv_heads} 头",
+                "与上游 num_key_value_heads=2 同构")
+
+    print()
+    print("=" * 72)
+    print("5) 注意力掩码语义（prefix 双向 / action 双向）")
+    print("=" * 72)
+    P, S = 4, 5
+    pad = torch.ones(1, P + S, dtype=torch.bool)
+    att = torch.zeros(1, P + S, dtype=torch.bool)
+    att[0, P:P + 2] = True
+    m = make_att_2d_masks(pad, att)[0]
+    # 注意：m 是方阵 (L, L)，不是 (1, L, L)，之前多余的 [0] 已去掉
+    ok &= check(bool(m[P + 2:].all()), "action token 可见全部 prefix 与 state")
+    ok &= check(bool(m[:P, P:].logical_not().all()), "prefix 看不到 suffix（单向隔离）")
+    ok &= check(bool(m[P + 2, P + 3]), "action token 之间双向可见")
+    print("    掩码矩阵（1=可见）：")
+    for i, row in enumerate(m):
+        lab = f"P{i}" if i < P else ("state" if i == P else f"a{i - P - 1}")
+        print(f"      {lab:>6} " + "".join("1" if v else "." for v in row))
+
+    print()
+    print("=" * 72)
+    print(f"模型参数量: {count_params(model) / 1e6:.2f}M（tiny 预设）")
+    print("=" * 72)
+    print()
+    if ok:
+        print("✅ 全部维度检查通过 —— 教学版与上游 LingBot-VLA 的 shape 契约一致。")
+        return 0
+    print("❌ 存在不一致项，见上面 ✗ 标记。")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

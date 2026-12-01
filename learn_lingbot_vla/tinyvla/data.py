@@ -1,0 +1,358 @@
+"""TinyVLA 数据流水线：复刻上游「LeRobot 数据集 → 模型输入」的完整链路。
+
+上游链路（`lingbotvla/data/vla_data/`）
+----------------------------------------
+    LeRobotDataset (parquet + 视频)
+        ↓ __getitem__ 取 chunk_size 帧动作（delta_timestamps）
+    FeatureTransform.apply()
+        ↓ 1) convert_features  原始键名 → 统一键名（robotwin.yaml 那套映射）
+        ↓ 2) 可选 action -= state
+        ↓ 3) Normalizer.normalize   bounds_99 / meanstd / minmax
+        ↓ 4) pad_and_concat  按 joint 补到各关节最大维，拼成统一向量
+        ↓ 5) prepare_state / prepare_action  补到 max_state_dim / max_action_dim
+        ↓ 6) prepare_images   resize+pad 到 224×224
+        ↓ 7) prepare_language tokenize 到 tokenizer_max_length
+    返回 dict: images / img_masks / state / lang_tokens / lang_masks / actions / joint_mask
+
+本文件用**合成机器人数据**替代 LeRobot 视频解码，但**每一步的张量维度与上游完全一致**，
+且归一化数学（bounds_99 → [-1,1]）逐字复刻，方便你在 CPU 上理解全流程。
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch.utils.data import Dataset
+
+from .config import TinyVLAConfig
+
+
+# ==========================================================================
+# 1) 归一化：与上游 transform.py 的 Normalizer 数学一致
+# ==========================================================================
+class Normalizer:
+    """复刻上游 `lingbotvla/data/vla_data/transform.py::Normalizer`。
+
+    上游支持四种 norm_type，robotwin 数据用 ``bounds_99``：
+        normalized = (x - q01) / (q99 - q01) * 2 - 1     → 落在 [-1, 1]
+    real 数据用 ``meanstd``：
+        normalized = (x - mean) / (std + 1e-6)
+    """
+
+    def __init__(self, norm_stats: dict, norm_type: str = "bounds_99"):
+        self.norm_stats = norm_stats
+        self.norm_type = norm_type
+
+    def normalize(self, value: np.ndarray, key: str) -> np.ndarray:
+        if key not in self.norm_stats:
+            return value
+        s = self.norm_stats[key]
+        if self.norm_type == "bounds_99":
+            low, high = np.asarray(s["q01"]), np.asarray(s["q99"])
+            return (value - low) / (high - low + 1e-6) * 2.0 - 1.0
+        if self.norm_type == "meanstd":
+            mean, std = np.asarray(s["mean"]), np.asarray(s["std"])
+            return (value - mean) / (std + 1e-6)
+        if self.norm_type == "minmax":
+            lo, hi = np.asarray(s["min"]), np.asarray(s["max"])
+            return (value - lo) / (hi - lo + 1e-6) * 2 - 1
+        return value
+
+    def unnormalize(self, value: np.ndarray, key: str) -> np.ndarray:
+        """反归一化，用于把模型输出转回真实动作空间（评估/部署时必需）。"""
+        if key not in self.norm_stats:
+            return value
+        s = self.norm_stats[key]
+        if self.norm_type == "bounds_99":
+            low, high = np.asarray(s["q01"]), np.asarray(s["q99"])
+            return ((value + 1.0) / 2.0) * (high - low + 1e-6) + low
+        if self.norm_type == "meanstd":
+            mean, std = np.asarray(s["mean"]), np.asarray(s["std"])
+            return value * (std + 1e-6) + mean
+        if self.norm_type == "minmax":
+            lo, hi = np.asarray(s["min"]), np.asarray(s["max"])
+            return (value + 1) / 2.0 * (hi - lo + 1e-6) + lo
+        return value
+
+
+def compute_norm_stats(actions: np.ndarray, states: np.ndarray) -> dict:
+    """生成与上游 norm_stats json 同结构的统计量。
+
+    上游 `scripts/compute_norm.py` 输出的字段：mean/std/q01/q99/q02/q98/min/max。
+    robotwin 用的是双机械臂，arm 维 12（左右各 6），effector 维 2（左右各 1）。
+    """
+    def _stats(x: np.ndarray) -> dict:
+        return {
+            "mean": x.mean(axis=0).tolist(),
+            "std": x.std(axis=0).tolist(),
+            "q01": np.quantile(x, 0.01, axis=0).tolist(),
+            "q99": np.quantile(x, 0.99, axis=0).tolist(),
+            "q02": np.quantile(x, 0.02, axis=0).tolist(),
+            "q98": np.quantile(x, 0.98, axis=0).tolist(),
+            "min": x.min(axis=0).tolist(),
+            "max": x.max(axis=0).tolist(),
+        }
+
+    return {
+        "action.arm.position": _stats(actions[:, :12]),
+        "action.effector.position": _stats(actions[:, 12:14]),
+        "observation.state.arm.position": _stats(states[:, :12]),
+        "observation.state.effector.position": _stats(states[:, 12:14]),
+    }
+
+
+# ==========================================================================
+# 2) 图像预处理：与上游 prepare_images 一致
+# ==========================================================================
+def resize_with_pad(img: torch.Tensor, height: int, width: int, pad_value: float = 0.0) -> torch.Tensor:
+    """等比缩放 + 左上补边，复刻上游 `resize_with_pad_item` 的几何行为。
+
+    上游用 ``F.pad(..., (pad_w, 0, pad_h, 0))``，即把内容推到**右下角**，
+    左上补 pad_value。这里保持一致。
+    """
+    c, cur_h, cur_w = img.shape
+    ratio = max(cur_w / width, cur_h / height)
+    new_h, new_w = int(cur_h / ratio), int(cur_w / ratio)
+    img = F.interpolate(img.unsqueeze(0), size=(new_h, new_w), mode="bilinear", align_corners=False).squeeze(0)
+
+    pad_h, pad_w = max(0, height - new_h), max(0, width - new_w)
+    return F.pad(img, (pad_w, 0, pad_h, 0), value=pad_value)
+
+
+def prepare_images(images: list[torch.Tensor], cfg: TinyVLAConfig, pad_value: float = 0.0):
+    """把多相机图像堆成 (n_cam, 3, 224, 224) + (n_cam,) mask。
+
+    上游语义：缺失相机填零且 mask=False，使模型知道"这个视角不存在"。
+    """
+    out, masks = [], []
+    for img in images:
+        if img is None:
+            out.append(torch.zeros(3, cfg.image_size, cfg.image_size))
+            masks.append(False)
+        else:
+            out.append(resize_with_pad(img, cfg.image_size, cfg.image_size, pad_value))
+            masks.append(True)
+    return torch.stack(out, dim=0), torch.tensor(masks, dtype=torch.bool)
+
+
+# ==========================================================================
+# 3) 语言预处理
+# ==========================================================================
+class SimpleTokenizer:
+    """极简"分词器"：按字符 hash 到 vocab 空间。
+
+    上游用 Qwen2.5-VL 的 BPE tokenizer，prompt 格式为：
+        <bos>{任务描述}\\n
+    并 padding 到 tokenizer_max_length=72。
+    这里保持**完全相同的输出形状和 padding 语义**，只是换成了确定性的字符级映射，
+    这样无需下载任何权重也能复现数据管线。
+    """
+
+    BOS, PAD = 1, 0
+
+    def __init__(self, vocab_size: int, max_length: int = 72):
+        self.vocab_size = vocab_size
+        self.max_length = max_length
+
+    def __call__(self, prompts: list[str]):
+        ids = torch.zeros(len(prompts), self.max_length, dtype=torch.long)      # PAD=0
+        masks = torch.zeros(len(prompts), self.max_length, dtype=torch.bool)
+
+        for i, p in enumerate(prompts):
+            # 上游约定：以 <bos> 开头、以 \n 结尾
+            text = p if p.startswith("<bos>") else f"<bos>{p}"
+            text = text if text.endswith("\n") else f"{text}\n"
+            tokens = [self.BOS] + [
+                (hash(ch) % (self.vocab_size - 2)) + 2 for ch in text[5:]
+            ]
+            tokens = tokens[: self.max_length]              # 截断
+            ids[i, : len(tokens)] = torch.tensor(tokens, dtype=torch.long)
+            masks[i, : len(tokens)] = True                  # 右侧 padding，mask 对应 False
+        return ids, masks
+
+
+# ==========================================================================
+# 4) 合成机器人数据集
+# ==========================================================================
+@dataclass
+class SynthEpisode:
+    """一段"演示轨迹"：观测 → 动作 chunk。"""
+    images: list[torch.Tensor]   # num_cameras 张 (3, H, W)
+    state: np.ndarray            # (14,) 真实 state
+    actions: np.ndarray          # (chunk_size, 14) 真实 action
+    task: str
+
+
+class SyntheticVLADataset(Dataset):
+    """合成数据集，输出与上游 VLADataset.__getitem__ **完全相同的键和维度**。
+
+    为什么用合成数据？
+    ------------------
+    真实跑通需要：LeRobot v3.0 数据集（几十 GB）+ Qwen2.5-VL 权重（7GB）+ GPU。
+    本教学版用可控的合成轨迹替代，目的是让你**看懂并跑通每一步的维度流转**；
+    一旦理解，把 ``_generate_episode`` 换成真实的 LeRobot 读取即可直接对接。
+
+    输出形状（与上游一致）：
+        images      (3, 3, 224, 224)
+        img_masks   (3,)
+        state       (32,)             # 14 真实维 + 18 padding
+        actions     (50, 32)          # chunk=50, 14 真实维 + 18 padding
+        lang_tokens (72,)
+        lang_masks  (72,)
+        joint_mask  (32,)             # 真实维为 True
+    """
+
+    def __init__(
+        self,
+        cfg: TinyVLAConfig,
+        num_samples: int = 256,
+        norm_type: str = "bounds_99",
+        seed: int = 0,
+    ):
+        self.cfg = cfg
+        self.num_samples = num_samples
+        self.norm_type = norm_type
+        self.rng = np.random.default_rng(seed)
+        self._episodes = [self._generate_episode(i) for i in range(num_samples)]
+        # 预先把图像 resize/pad 好并缓存 —— 与上游 dataloader 的预处理思想一致，
+        # 避免每个 step 重复做插值（否则 CPU 上会慢 3 倍）。内存换速度。
+        self._image_cache = {}
+
+        # 用全部样本算归一化统计量 —— 对应上游 Step 3「Compute Norm Statistics」
+        all_actions = np.concatenate([e.actions for e in self._episodes], axis=0)
+        all_states = np.stack([e.state for e in self._episodes], axis=0)
+        self.norm_stats = compute_norm_stats(all_actions, all_states)
+        self.normalizer = Normalizer(self.norm_stats, norm_type)
+
+        self.tokenizer = SimpleTokenizer(cfg.vocab_size, cfg.tokenizer_max_length)
+
+    # -------- 生成一段假轨迹：让"抓取并放置"有可学的规律 --------
+    def _generate_episode(self, idx: int) -> SynthEpisode:
+        """构造一个**确定可学**的映射，用于验证整条链路端到端正确。
+
+        设计要点（为什么这样造数据）
+        ----------------------------
+        真实 LeRobot 数据里，动作由「当前状态 + 视觉目标」共同决定。教学版把它
+        简化成两条规律，让 8.75M 参数的小模型在 CPU 上几百步就能学会：
+
+        规律 1（占主导，来自 state）：action[t] = state + t * delta(state)
+                —— 回归到 state 的非线性函数，模仿"往目标移动"。
+        规律 2（来自视觉）：目标斑块位置会给 delta 加一个小的视觉修正项。
+
+        这样 loss 能明显下降，你可以借此确认「数据 → 模型 → 损失 → 反传」这条
+        链路是对的。一旦换成真实数据，只需要替换本函数。
+        """
+        cfg = self.cfg
+        rng = np.random.default_rng(1000 + idx)
+
+        # ---- 当前状态：14 维（左臂 6 + 右臂 6 + 左夹爪 1 + 右夹爪 1）----
+        state = rng.uniform(-1, 1, size=14).astype(np.float32)
+        state[12:] = rng.uniform(0, 1, size=2).astype(np.float32)   # 夹爪 [0,1]
+
+        # ---- 规律 1：delta 是 state 的固定非线性函数 ----
+        # 用 sin/cos 制造非平凡但可拟合的关系（线性模型无法拟合，能验证 MLP 有效）
+        delta = 0.35 * np.sin(state * 2.0) + 0.15 * np.cos(state * 3.0)
+        delta[12:] = 0.3 * (1.0 - state[12:])      # 夹爪趋向闭合
+
+        t = np.linspace(0, 1, cfg.chunk_size, dtype=np.float32)[:, None]
+        actions = (state[None, :] + t * delta[None, :]).astype(np.float32)
+
+        # ---- 图像：把 state 编码成可被视觉读出的"目标斑块" ----
+        # 设计意图：图像里的小球位置 = state 的函数，因此视觉与 state **信息一致**，
+        # 模型可以从两路任取其一。这样：
+        #   1) 数据是完全确定、可学的（flow matching 的 loss 能降到很低）；
+        #   2) 图像通路真实参与前向（不是摆设），可以观察 img_masks 的作用。
+        # 真实 LeRobot 数据里 visual 携带 state 看不到的信息（物体位置），
+        # 结构相同，只是相关性更弱。
+        imgs = []
+        for cam in range(cfg.num_cameras):
+            base = torch.zeros(3, cfg.image_size, cfg.image_size)
+            yy, xx = torch.meshgrid(
+                torch.linspace(0, 1, cfg.image_size),
+                torch.linspace(0, 1, cfg.image_size),
+                indexing="ij",
+            )
+            # 用 state 的两个分量决定斑块位置（确定性映射）
+            cx = float(state[cam * 2] * 0.35 + 0.5)
+            cy = float(state[cam * 2 + 1] * 0.35 + 0.5)
+            blob = torch.exp(-(((xx - cx) ** 2 + (yy - cy) ** 2) / 0.01))
+            base[0] = blob
+            base[1] = yy * 0.3
+            base[2] = xx * 0.3
+            imgs.append(base)
+
+        return SynthEpisode(
+            images=imgs,
+            state=state,
+            actions=actions,
+            task="pick up the object and place it in the box",
+        )
+
+    def __len__(self) -> int:
+        return self.num_samples
+
+    def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
+        cfg = self.cfg
+        ep = self._episodes[idx]
+
+        # ---- 1) 归一化（对应 FeatureTransform.apply 的 normalizer 步骤）----
+        a_arm = self.normalizer.normalize(ep.actions[:, :12], "action.arm.position")
+        a_eff = self.normalizer.normalize(ep.actions[:, 12:14], "action.effector.position")
+        actions = np.concatenate([a_arm, a_eff], axis=1)          # (50, 14)
+
+        s_arm = self.normalizer.normalize(ep.state[:12], "observation.state.arm.position")
+        s_eff = self.normalizer.normalize(ep.state[12:14], "observation.state.effector.position")
+        state = np.concatenate([s_arm, s_eff], axis=0)            # (14,)
+
+        # ---- 2) pad 到 max_state_dim / max_action_dim（上游 prepare_state/action）----
+        state_pad = np.zeros(cfg.max_state_dim, dtype=np.float32)
+        state_pad[: cfg.real_action_dim] = state
+        action_pad = np.zeros((cfg.chunk_size, cfg.max_action_dim), dtype=np.float32)
+        action_pad[:, : cfg.real_action_dim] = actions
+
+        # ---- 3) joint_mask：区分真实维与 padding（上游 prepare_joint_pad）----
+        joint_mask = np.zeros(cfg.max_action_dim, dtype=bool)
+        joint_mask[: cfg.real_action_dim] = True
+
+        # ---- 4) 图像（带缓存，避免每步重复 resize）----
+        if idx not in self._image_cache:
+            self._image_cache[idx] = prepare_images(ep.images, cfg)
+        images, img_masks = self._image_cache[idx]
+
+        # ---- 5) 语言 ----
+        lang_tokens, lang_masks = self.tokenizer([ep.task])
+
+        return {
+            "images": images,
+            "img_masks": img_masks,
+            "state": torch.from_numpy(state_pad),
+            "actions": torch.from_numpy(action_pad),
+            "joint_mask": torch.from_numpy(joint_mask),
+            "lang_tokens": lang_tokens[0],
+            "lang_masks": lang_masks[0],
+        }
+
+    def save_norm_stats(self, path: str | Path) -> None:
+        """导出成与上游 assets/norm_stats/*.json 同格式。"""
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w") as f:
+            json.dump({"norm_stats": self.norm_stats}, f, indent=2)
+        print(f"[norm_stats] 已写入 {path}")
+
+
+def collate(batch: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
+    """批次拼接，对应上游 VLADataCollatorWithPacking。
+
+    上游做法是对 state_features 逐个 unsqueeze(0) 后 cat(dim=0)，
+    等价于这里对每个键直接 stack。
+    """
+    keys = batch[0].keys()
+    out = {k: torch.stack([b[k] for b in batch], dim=0) for k in keys}
+    return out

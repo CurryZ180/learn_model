@@ -1,0 +1,16 @@
+# 训练产物：不要入库
+runs/
+*.pt
+*.pth
+*.ckpt
+
+# Python
+__pycache__/
+*.py[cod]
+*.so
+.venv/
+venv/
+
+# 日志
+*.log
+loss.jsonl
