@@ -1,0 +1,20 @@
+# 训练产物
+runs/
+*.pt
+*.pth
+*.ckpt
+
+# Python
+__pycache__/
+*.py[cod]
+*.so
+.venv/
+venv/
+
+# 日志与临时文件
+*.log
+loss.jsonl
+t.txt
+tr.txt
+vd.txt
+bench.txt

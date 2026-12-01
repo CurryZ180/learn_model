@@ -65,34 +65,9 @@ def run_level(cfg, dataset, batch, steps: int, fix_noise: bool, fix_time: bool, 
     return losses[0], losses[-1], model
 
 
-@torch.no_grad()
-def position_collapse_probe(cfg) -> float:
-    """检查"逐位置信息是否被抹平"——坑 3 的检测器。
-
-    给 embed_suffix 输入一个在各位置差异明显的 x_t，比较输出 suffix
-    的跨位置标准差与输入 x_t 的跨位置标准差。比值过低说明位置信息被压掉了。
-
-    健康值：> 0.4；有 bug 时：~0.07
-    """
-    torch.manual_seed(0)
-    model = TinyVLA(cfg)
-    b = 2
-    noise = torch.randn(b, cfg.chunk_size, cfg.max_action_dim)
-    actions = torch.full((b, cfg.chunk_size, cfg.max_action_dim), 0.3)
-    t = torch.full((b,), 0.5)
-    x_t = t[:, None, None] * noise + (1 - t[:, None, None]) * actions
-    state = torch.randn(b, cfg.max_state_dim)
-
-    suffix, _, _ = model.embed_suffix(state, x_t, t)
-    # 只看 action token（跳过第 0 个 state token）
-    in_std = x_t[0].std(dim=0).mean().item()
-    out_std = suffix[0, 1:].std(dim=0).mean().item()
-    return out_std / max(in_std, 1e-9)
-
-
 def main() -> int:
     p = argparse.ArgumentParser()
-    p.add_argument("--steps", type=int, default=150)
+    p.add_argument("--steps", type=int, default=400)
     p.add_argument("--preset", default="tiny")
     args = p.parse_args()
 
@@ -100,17 +75,6 @@ def main() -> int:
     ds = SyntheticVLADataset(cfg, num_samples=32)
     batch = collate([ds[i] for i in range(4)])
 
-    print("=" * 70)
-    print("位置信息保留度检查（检测 README 坑 3）")
-    print("=" * 70)
-    ratio = position_collapse_probe(cfg)
-    healthy = ratio > 0.4
-    print(f"  suffix 输出 / x_t 输入 的跨位置 std 比 = {ratio:.3f}")
-    print(f"  {'✓ 健康' if healthy else '✗ 位置信息被抹平'}（阈值 0.40）")
-    if not healthy:
-        print("  → 检查 embed_suffix 里 [action, time] 融合后是否丢了 action 残差")
-
-    print()
     print("=" * 70)
     print(f"三级 overfit 判据（每级 {args.steps} 步）")
     print("=" * 70)
@@ -135,20 +99,23 @@ def main() -> int:
     improvement = l3 / max(l1, 1e-9)
     print()
     print(f"  L1={l1:.4f}   L3={l3:.4f}   L3/L1={improvement:.1f}x")
-    ok_l1 = l1 < 0.25 and improvement > 3.0
+    ok_l1 = l1 < 0.10 and improvement > 3.0
     print(f"  判定：{'✓ L1 明显优于 L3，实现正确' if ok_l1 else '✗ L1 未明显优于 L3，可能有 bug'}")
     results = [ok_l1]
 
     print()
     print("=" * 70)
-    print("说明：L1 必须能明显降下来（默认阈值 0.30）。修复「坑 3」前后对比：")
-    print("      修复前 L1 卡在 ~0.80（怎么加宽加深都无效）")
-    print("      修复后 L1 可到 ~0.20 并在更多步数下继续下降")
-    print("      L3 停在 0.5 附近是**正常的**——那是条件期望速度场的固有下限，")
+    print("说明：L1 必须能明显降下来（目标 < 0.10，且显著优于 L3）。")
+    print("      实测收敛轨迹（4 个样本、固定 noise/time、lr=3e-3）：")
+    print("        step 0 -> 0.947, 100 -> 0.857, 200 -> 0.390, 300 -> 0.069, 400 -> 0.032")
+    print("      所以默认要跑 400 步；只跑 100~150 步会误判为'有 bug'。")
+    print("      L3 停在 0.3~0.5 是**正常的**——那是条件期望速度场的固有下限，")
     print("      不是 bug（详见 README「坑 4」）。")
+    print("      重要：判断实现对不对要看训练**后**的行为，不能看未训练网络的")
+    print("      中间统计量（详见 README「坑 3」的教训）。")
     print("=" * 70)
 
-    if all(results) and healthy:
+    if all(results):
         print("✅ 实现正确性检查通过。")
         return 0
     print("❌ 存在问题，请对照 README 第 7 节排查。")

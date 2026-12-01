@@ -1,0 +1,378 @@
+# 从零读懂 LingBot-VLA **v2** 训练流程（CPU 可跑通版）
+
+> 这是 [`learn_lingbot_vla`](../learn_lingbot_vla/README.md)（v1 版）的姊妹篇。
+> v1 版讲清楚了 flow matching 的数学和双流结构；**这一篇专门讲 v2 到底改了什么**。
+
+**先给结论**：v2 的 **flow matching 核心数学与 v1 完全相同**，
+所有改动都在「模型结构、归一化、训练策略」三块。所以建议先读 v1 版，
+再来读这篇看增量。
+
+---
+
+## 0. v2 相对 v1 的差异总表（**本文核心**）
+
+| 项 | v1 | v2 | 为什么改 |
+|---|---|---|---|
+| 视觉语言模型 | Qwen2.5-VL-3B | **Qwen3-VL-4B** | 更强的视觉/语言底座 |
+| VLM 隐层 | 2048 | **2560** | 随底座变化 |
+| expert attention | 16 头（与 VLM 共用） | **32 头（独立配置）** | 让动作专家有自己的容量 |
+| expert FFN | MLP | **MoE：32 专家 / top-4** | 稀疏扩容量，算力近似不变 |
+| 路由激活 | — | **sigmoid** | 比 softmax 更适合 top-k 稀疏 |
+| 路由均衡 | — | **无损失均衡**（correction bias） | 避免 token 全挤到少数专家 |
+| 时间注入 | 拼进 action token | **AdaRMSNorm**（`adanorm_time`） | 时间进入**每一层** |
+| 归一化 | `bounds_99`（clamp ±1.5） | **`bounds_99_woclip`**（不裁剪） | 极端动作不被压平 |
+| `norm_type` 形态 | 单字符串 | **按关节的 list** | 每个关节可不同 |
+| `max_state/action_dim` | 32 | **55** | 跨机器人统一动作空间 |
+| VLM 注意力 | 双向 | **`vlm_causal: true`** | 与自回归底座一致 |
+| 优化器 | adamw | **muon** | 2D 权重正交化更新 |
+| lr 调度 | constant | **cosine → lr_min** | |
+| 并行 | fsdp2 | fsdp2 + **vlm_fsdp** | |
+| **flow matching** | `x_t=ta+(1-t)n`，`u=n-a` | **完全相同** | ★ 论文核心未变 |
+
+上面的每一条，本仓库都有对应代码和可执行的验证（见第 3、4 节）。
+
+---
+
+## 1. v2 没变的部分（重要，先说清楚）
+
+`modeling_lingbot_vla_v2.py:792-794` 与 v1 一模一样：
+
+```python
+time_expanded = time[:, None, None]
+x_t = time_expanded * noise + (1 - time_expanded) * actions
+u_t = noise - actions
+...
+losses = F.l1_loss(u_t, v_t, reduction="none")     # loss_type == "L1_fm"
+```
+
+推理也是同样的 Euler 积分（10 步）。**所以 v1 版里讲的 flow matching 原理、
+注意力掩码规则、`make_att_2d_masks` 的 `cumsum` 技巧、Beta(1.5,1.0) 时间采样，
+在 v2 里全部适用，不需要重学。**
+
+数据维度也基本没变（robotwin 配置）：
+
+```
+224×224 图 → patch 14 → 256 patch/相机 → 每个 patch 展平 1176 维
+          → spatial merge 2×2 → 64 token/相机 × 3 相机 = 192
+加语言 72 = prefix 264；加 state 1 + action 50 = suffix 51；总长 315
+```
+
+**唯一变的是 `max_state_dim` / `max_action_dim`：32 → 55。**
+
+---
+
+## 2. 为什么是 55？一个容易懵的维度
+
+v2 的 `robotwin.yaml` 写着：
+
+```yaml
+joints:
+  - arm.position: 14
+  - end.position: 14
+  - effector.position: 2
+action_dim: 55
+max_action_dim: 55
+max_state_dim: 55
+```
+
+按 joints 加起来是 `14+14+2 = 30`，但配置写 55。原因：
+
+- `joints` 声明的是**每个关节允许的最大维度**（跨所有机器人取的最大值，
+  因为 v2 支持多机器人联合训练）。
+- `55` 是**整个统一动作空间的总维度**，包含了所有可能机器人的所有关节，
+  再加各关节对齐后剩余的空间。
+- 具体到 robotwin 数据：`norm_stats/robotwin.json` 里只有 `arm.position`(12)
+  和 `effector.position`(2)，`end.position` 根本没出现。
+
+所以教学版严格照抄这个结构：
+- `max_state_dim = max_action_dim = **55**`（张量长度）
+- `padded_dim = **16**`（真正有内容的位数：arm 补到 14 + effector 2）
+- `real_action_dim = **14**`（`joint_mask` 为 True 的数量）
+
+**`joint_mask` 中间是带空洞的**，这点最容易写错：
+
+```
+位置:  0...11 | 12 13 | 14 15 | 16 ...... 54
+内容:  arm 12 | pad   | eff 2 | 全是 padding
+mask:  T×12   | F×2   | T×2   | F×39
+```
+
+上游 `pad_and_concat` 的构造方式决定了这一点：
+`action_joints_pad.append(F.pad(torch.ones(真实维), (0, pad_len)))`
+—— 关节内部为对齐 `joints_max_dim` 补的零，在 mask 里也是 `False`。
+
+用 `python -m tinyvla2.verify_dims` 可以直接看到这个 mask 被检查过。
+
+---
+
+## 3. v2 的四个实质变化（带代码）
+
+### 3.1 动作专家有独立的 attention 配置
+
+v1 里 expert 和 VLM 共用 16 头，靠 `num_heads × head_dim` 都是 2048 来对齐，
+所以能直接拼序列。**v2 把 expert 拆成独立配置**：
+
+```yaml
+# LingbotVLAV2Config 默认值
+expert_hidden_size: 768
+action_num_attention_heads: 32      # ← v1 是 16
+action_num_key_value_heads: 2
+action_head_dim: 128
+```
+
+注意 `32 × 128 = 4096 ≠ 2560`（VLM 隐层），**v1 那个"两边都等于 2048"的
+前提在 v2 里不成立了**。v2 仍然拼接序列，但两路的 q/k/v/o 都是独立投影，
+各自把宽度映射到注意力空间后再拼。
+
+教学版 `model.py::JointBlockV2` 完整保留了这个结构，并允许
+`vlm_num_heads=16` 与 `action_num_attention_heads=32` 并存。
+
+### 3.2 MoE 动作专家
+
+对应 `qwen2_action_expert.py::Qwen2TokenMoeBlock`：
+
+```
+router_logits = gate(h)                    # 每 token 独立
+scores = sigmoid(router_logits)            # ← router_activation="sigmoid"
+scores_for_choice = scores + e_score_correction_bias   # 无损失负载均衡
+topk → selected, weights = scores.gather(selected)
+weights /= sum                             # norm_topk_prob
+weights *= routed_scaling_factor           # 4.0
+out = Σ_k w_k · expert_k(h) + shared_expert(h)
+```
+
+**三个极易踩的坑**（教学版都实现了）：
+
+1. **gate 必须在 fp32 下算**。上游注释原文：
+   *"bf16 gate logits can flip top-k selection on near-equal scores ->
+   routing jitter / rotating dead experts"*。
+   bf16 下分数接近时 top-k 会翻转，导致路由抖动、专家"饿死"。
+2. **`routed_scaling_factor=4.0`**：路由输出要乘这个系数，才能和 shared expert
+   的量级匹配。漏掉会让 routed 部分几乎不起作用。
+3. **`norm_topk_prob=True`**：top-k 权重先归一化**再**乘 scaling factor，顺序不能反。
+
+此外 v2 有两个辅助损失（`robotwin.yaml`）：
+
+```yaml
+router_z_loss_coeff: 1e-4          # 惩罚 router logits 幅度
+sequence_wise_loss_coeff: 1e-3     # 惩罚专家负载不均
+```
+
+教学版的 `MoEFFN.forward` 返回 `(output, aux_loss)`，训练时
+`total = flow_matching_loss + aux_loss`。
+
+### 3.3 AdaRMSNorm：时间注入方式的改变
+
+v1 是把 `time_emb` 拼到 action token 上（只在**入口**注入一次）。
+v2 开 `adanorm_time: true` 后，会调用
+`replace_lnorm_with_adanorm(...)` 把 expert 里**每一层**的 RMSNorm 换成 `AdaRMSNorm`：
+
+```python
+class AdaRMSNorm(nn.Module):
+    # y = RMSNorm(x) * (1 + gamma(cond)) + beta(cond)
+    def __init__(self, hidden_size, cond_dim, eps=1e-6):
+        ...
+        self.gamma = nn.Linear(cond_dim, hidden_size)
+        self.beta  = nn.Linear(cond_dim, hidden_size)
+        # DiT style init：让初始调制为恒等，不破坏预训练权重
+        nn.init.zeros_(self.gamma.weight); nn.init.constant_(self.gamma.bias, 1.0)
+        nn.init.zeros_(self.beta.weight);  nn.init.zeros_(self.beta.bias)
+```
+
+**那个初始化细节很关键**：`gamma.weight=0, gamma.bias=1` 让初始时调制等价于恒等。
+如果忘了，加载预训练权重后一开始就会被随机调制破坏。
+
+好处：时间信息进入每一层，扩散模型里这是 DiT 的标准做法，收敛更好。
+
+### 3.4 `bounds_99_woclip`：不裁剪的归一化
+
+v1 的 `bounds_99`：
+
+```python
+normalized = (x - q01) / (q99 - q01 + 1e-6) * 2 - 1
+normalized = torch.clamp(normalized, min=-1.5, max=1.5)     # ← 裁剪
+```
+
+v2 的 `bounds_99_woclip`（`transform.py:98-101`）：
+
+```python
+normalized = (x - q01) / (q99 - q01 + 1e-6) * 2 - 1
+# 没有 clamp！
+```
+
+**实际差别有多大**（教学版可复现）：
+
+```
+输入全是 100（远超 q99）:
+  bounds_99          → 输出范围 [1.50, 1.50]      # 全被压平到上界
+  bounds_99_woclip   → 输出范围 [81.3, 119.9]     # 保留了真实差异
+```
+
+机器人动作常有超出 q01/q99 的极端值。裁到 1.5 意味着这些动作的**相对大小
+全被抹平**——模型学不到"这个动作比那个更极端"。v2 改成 woclip 就是为了保住这个信息。
+
+另外 v2 的 `norm_type` 从字符串变成**按关节的列表**：
+
+```yaml
+# v1
+norm_type: bounds_99
+
+# v2：每个关节可以不同
+norm_type:
+  - arm.position: bounds_99_woclip
+  - end.position: bounds_99_woclip
+  - effector.position: bounds_99_woclip
+```
+
+v2 还新增了 `bounds_98` / `minmax` 的 `_woclip` 变体，以及 `std`、`sincos`
+（`sincos` 只允许用于 state，把角度转成 cos/sin 以避免 ±π 处不连续）。
+
+### 3.5 `vlm_causal`：prefix 从双向变因果
+
+v2 的 robotwin 配置开 `vlm_causal: true`。影响体现在 `att_masks` 的构造：
+
+```python
+# v1: prefix 双向
+att_masks = torch.zeros(...)      # 全 0
+
+# v2: prefix 因果
+att_masks = torch.ones(...)       # 全 1
+```
+
+`make_att_2d_masks` 的 `cumsum[j] <= cumsum[i]` 规则会把全 1 变成下三角。
+`python -m tinyvla2.verify_dims` 会同时打印两种掩码，直观对比：
+
+```
+vlm_causal=False (v1):        vlm_causal=True (v2):
+  P0 1111.....                  P0 1........
+  P1 1111.....                  P1 11.......
+  P2 1111.....                  P2 111.......
+  P3 1111.....                  P3 1111.....
+  state 11111....               state 11111....
+  a0 111111111                  a0 111111111
+```
+
+注意 **suffix 部分两种配置下完全相同**——动作 token 之间仍然全可见，
+因为它们要作为一个整体（chunk）一起生成。
+
+---
+
+## 4. 怎么跑
+
+```bash
+conda activate lingbot-debug
+
+cd learn_model/learn_lingbot_vla_v2
+
+# ① 维度 + v1/v2 差异自检（几秒，不训练）
+python -m tinyvla2.verify_dims --show-diff
+
+# ② 冒烟（约 1-2 分钟）
+python -m tinyvla2.train --steps 30 --log-every 10 --out runs/smoke
+
+# ③ 正式训练（约 15 分钟）
+python -m tinyvla2.train --steps 600 --log-every 100 --out runs/v2
+
+# 想对比 muon 与 adamw？
+python -m tinyvla2.train --steps 600 --optimizer adamw --out runs/v2_adamw
+```
+
+`--show-diff` 会打印完整的 v1→v2 差异表。
+
+---
+
+## 5. 实测结果
+
+tiny 预设（13.79M 参数，MoE-FFN 占 6.7%），CPU 约 1.9 秒/步，600 步约 20 分钟：
+
+| 指标 | 值 |
+|---|---|
+| 起始 loss | 1.046 |
+| **600 步后 loss** | **0.231** |
+| **采样动作 MAE**（仅真实 14 维） | **0.177** |
+| MoE 辅助损失 | 0.0024 → 0.0027（稳定，无坍缩） |
+
+**与基线对比**（同一批数据，归一化空间）：
+
+| 方法 | 动作 MAE |
+|---|---|
+| **TinyVLA2（600 步）** | **0.177** |
+| 朴素基线：恒输出 state | 0.098 |
+| 恒输出 0 | 0.588 |
+| 随机噪声 | 0.957 |
+
+对比之下 v1 教学版同样 600 步的采样 MAE 是 **0.281**，v2 明显更好——
+这与 v2 引入 MoE、AdaRMSNorm、woclip 归一化的预期一致。
+
+> 「恒输出 state」这个基线很强（0.098），是因为教学版数据里
+> `action[t] = state + t·delta(state)`，第 0 步动作近似等于 state。
+> 它是个合理参照点，说明模型还有提升空间（见第 6 节）。
+
+MoE 的监控输出在训练日志里：
+
+```
+step 100/600  loss 0.8xxx  aux 0.00245  gn 1.2  lr 9.5e-04  1500ms
+  [moe] experts=8 gate_norm_mean=0.42 std=0.03
+```
+
+`aux` 稳定且 `std` 很小 → 各专家负载均衡，没有出现"专家坍缩"。
+如果 `aux` 暴涨或 `std` 变很大，说明路由把 token 都推给了少数专家。
+
+---
+
+## 6. 关于「训练 loss 下降 ≠ 采样一定好」
+
+这一点与 v1 版相同，**必须说清楚**：教学版用的是合成数据，每个 state 只对应
+一条确定轨迹，而训练时 noise 是逐元素独立随机的。flow matching 学的是
+**条件期望速度场** `E[noise - a | x_t, t]`，噪声不可预测时这个期望会把轨迹细节平均掉。
+
+所以：**单步 loss 能明显下降（证明链路正确），但用 `sample_actions()` 采出来的
+动作质量有限（说明数据/容量不足）**。这个教学版的定位是让你看清 v2 的结构与
+每个改动的效果，不是产出可用策略。
+
+这个局限本身也有教学价值：它让你亲眼看到 flow matching 里
+**「训练目标」和「采样质量」是两件不同的事**——读论文时最容易忽略。
+
+---
+
+## 7. 代码地图：v2 教学版 ↔ 上游 v2
+
+| 教学版 | 上游 v2 | 说明 |
+|---|---|---|
+| `tinyvla2/config.py` | `configs/vla/robotwin/robotwin.yaml`<br>`lingbot_vla/configuration_lingbot_vla.py` | 维度与 v2 开关 |
+| `tinyvla2/data.py` | `data/vla_data/transform.py`（v2 版） | `bounds_99_woclip`、逐关节 norm |
+| `tinyvla2/model.py::VisionEncoder` | `qwen3vl_in_vla.py` | Qwen3-VL vision tower |
+| `tinyvla2/model.py::MoEFFN` | `qwen2_action_expert.py::Qwen2TokenMoeBlock` | MoE + 路由 |
+| `tinyvla2/model.py::AdaRMSNorm` | `modeling_lingbot_vla_v2.py::AdaRMSNorm` | 时间注入 |
+| `tinyvla2/model.py::JointBlockV2` | `PaliGemmaWithExpertModel`（v2 版） | 双流 + 独立头数 |
+| `tinyvla2/model.py::TinyVLA2.forward` | `modeling_lingbot_vla_v2.py::forward` | flow matching |
+| `tinyvla2/train.py::Muon` | `lingbotvla/optim`（muon） | Newton-Schulz 正交化 |
+| `tinyvla2/verify_dims.py` | —（教学版新增） | 维度自检 + v1/v2 对照 |
+
+---
+
+## 8. 与 v1 教学版的关系
+
+| | `learn_lingbot_vla` (v1) | `learn_lingbot_vla_v2` (v2) |
+|---|---|---|
+| 对应上游 | `vla/lingbot-vla` | `vla/lingbot-vla-v2` |
+| VLM | Qwen2.5-VL-3B 风格 | Qwen3-VL-4B 风格 |
+| expert | 16 头 + MLP | **32 头 + MoE** |
+| 时间注入 | 拼进 token | **AdaRMSNorm** |
+| 归一化 | `bounds_99` | **`bounds_99_woclip`** |
+| max dim | 32 | **55** |
+| prefix 注意力 | 双向 | **因果** |
+| 优化器 | AdamW | **Muon** |
+| 参数量 | 9.09M | 13.79M |
+
+**建议阅读顺序**：先 v1（理解 flow matching 与双流结构）→ 再 v2（看增量）。
+两边的 `verify_dims` 都可以跑，对照着看维度表最直观。
+
+---
+
+## 9. 参考文献
+
+- LingBot-VLA v2 上游源码：`../vla/lingbot-vla-v2/`
+- v1 教学版：[`../learn_lingbot_vla/README.md`](../learn_lingbot_vla/README.md)
+- π0（flow matching + action expert 的原始设计）：Physical Intelligence
+- DeepSeekMoE / Mixtral 的 top-k 路由与无损失负载均衡思路

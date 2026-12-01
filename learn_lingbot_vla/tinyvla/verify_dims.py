@@ -29,13 +29,16 @@ UPSTREAM = {
     "patch_size": (14, "modeling_lingbot_vla.py: vision_config.patch_size"),
     "spatial_merge": (2, "modeling_lingbot_vla.py: vision_config.spatial_merge_size"),
     "num_cameras": (3, "configs/robot_configs/robotwin.yaml: 3 个相机"),
+    "temporal_patch_size": (2, "modeling_lingbot_vla.py: vision_config.temporal_patch_size"),
+    "patch_flat_dim": (1176, "3 * temporal_patch(2) * 14 * 14 = 1176，image_processor 输出最后一维"),
     "tokens_per_camera": (64, "224/14=16 -> 16^2=256 patch -> /4 = 64 token"),
     "num_image_tokens": (192, "3 相机 x 64"),
     "tokenizer_max_length": (72, "robotwin_load20000h.yaml: tokenizer_max_length"),
     "chunk_size": (50, "arguments.py: chunk_size 默认 50"),
     "max_state_dim": (32, "arguments.py: max_state_dim 默认 32"),
     "max_action_dim": (32, "arguments.py: max_action_dim 默认 32"),
-    "real_action_dim": (14, "robotwin.yaml: arm 6x2 + effector 1x2"),
+    "padded_dim": (16, "pad_and_concat: arm 补到 14 + effector 2"),
+    "real_action_dim": (14, "joint_mask 为 True 的维度数（arm 的 [12:14] 是 padding）"),
     "prefix_len": (264, "192 视觉 + 72 语言"),
     "suffix_len": (51, "1 state + 50 action"),
     "num_denoise_steps": (10, "arguments.py: num_steps 默认 10"),
@@ -69,6 +72,9 @@ def main() -> int:
         num_image_tokens=cfg.num_image_tokens,
         prefix_len=cfg.prefix_len,
         suffix_len=cfg.suffix_len,
+        # 以下都是 property，asdict 收集不到，要显式取
+        patch_flat_dim=cfg.patch_flat_dim,
+        num_patches=cfg.num_patches,
     )
     for key, (want, why) in UPSTREAM.items():
         got = actual.get(key)
@@ -82,7 +88,8 @@ def main() -> int:
     ds = SyntheticVLADataset(cfg, num_samples=8)
     item = ds[0]
     expect = {
-        "images": (cfg.num_cameras, 3, cfg.image_size, cfg.image_size),
+        # 关键：不是原始图像，而是 patch 序列
+        "images": (cfg.num_cameras, cfg.num_patches, cfg.patch_flat_dim),
         "img_masks": (cfg.num_cameras,),
         "state": (cfg.max_state_dim,),
         "actions": (cfg.chunk_size, cfg.max_action_dim),
@@ -93,6 +100,17 @@ def main() -> int:
     for k, want in expect.items():
         got = tuple(item[k].shape)
         ok &= check(got == want, f"{k:12s} {got}", "" if got == want else f"期望 {want}")
+
+    # joint_mask 必须"中间带空洞"：arm 的 [12:14] 是 False
+    jm = item["joint_mask"]
+    ok &= check(int(jm.sum()) == cfg.real_action_dim,
+                f"joint_mask True 数 = {int(jm.sum())}",
+                f"应等于真实维 {cfg.real_action_dim}")
+    ok &= check(not bool(jm[12]) and not bool(jm[13]),
+                "joint_mask[12:14] 为 False（arm 对齐到 14 时补的零）",
+                "这才是上游 pad_and_concat 的精确行为")
+    ok &= check(bool(jm[14]) and bool(jm[15]),
+                "joint_mask[14:16] 为 True（effector）")
 
     print()
     print("=" * 72)

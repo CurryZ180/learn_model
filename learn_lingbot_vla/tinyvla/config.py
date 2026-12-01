@@ -23,7 +23,10 @@
 | chunk_size | 50 | `chunk_size` 默认 50 |
 | max_state_dim | 32 | `max_state_dim` 默认 32 |
 | max_action_dim | 32 | `max_action_dim` 默认 32 |
-| 真实 action 维度 | 14 (arm12+effector2) | `configs/robot_configs/robotwin.yaml` |
+| 关节声明维度 | arm.position:14, effector.position:2 | `configs/vla/robotwin_load20000h.yaml` joints |
+| 数据实际维度 | arm 12, effector 2 | `assets/norm_stats/robotwin_50.json` |
+| 拼接后向量长度 | 16 | `pad_and_concat`: arm 补到 14 + effector 2 = 14+2 |
+| **joint_mask 为 True 的维度** | **14** | 只有真实数据位是 True；arm 的 [12:14] pad 位是 False |
 | 去噪步数 | 10 | `num_steps` 默认 10 |
 | head_dim | 128 | `qwenvl/qwen_expert` 默认 head_dim |
 | num_heads | 16 | 同上 |
@@ -38,13 +41,26 @@ class TinyVLAConfig:
     # ---------------- 数据维度（与上游完全一致，不要改） ----------------
     image_size: int = 224
     patch_size: int = 14
+    temporal_patch_size: int = 2   # Qwen2.5-VL 的 Conv3d 时间维
+    vision_in_channels: int = 3
     spatial_merge: int = 2
     num_cameras: int = 3
     tokenizer_max_length: int = 72
     chunk_size: int = 50          # n_action_steps
     max_state_dim: int = 32
     max_action_dim: int = 32
-    real_action_dim: int = 14     # arm 12 + effector 2
+    # 拼接后的向量长度 = arm(补到14) + effector(2) = 16
+    # 注意区分两件事：
+    #   padded_dim = 16  → state/actions 张量的前 16 维是"有内容的"（含 pad 零）
+    #   real_dim   = 14  → joint_mask 为 True 的维度数（真正参与 loss 的）
+    padded_dim: int = 16
+    real_action_dim: int = 14
+
+    # robotwin 的关节布局：joints 声明最大维 vs 数据实际维
+    # arm.position: 声明 14, 实际 12 -> 占 [0:14]，其中 [12:14] 为 padding
+    # effector.position: 声明 2, 实际 2  -> 占 [14:16]
+    joint_max_dims: tuple = (("arm.position", 14), ("effector.position", 2))
+    joint_data_dims: tuple = (("arm.position", 12), ("effector.position", 2))
     num_denoise_steps: int = 10   # 推理时 Euler 积分步数
 
     # ---------------- attention 结构（决定双流能否拼接） ----------------
@@ -72,10 +88,6 @@ class TinyVLAConfig:
     seed: int = 0
     time_alpha: float = 1.5       # sample_beta(1.5, 1.0)
     time_beta: float = 1.0
-    # time 编码在 [action, time] 拼接中的缩放系数。
-    # 上游宽度大（proj_width=768）时天然没问题；tiny 版必须压小，
-    # 否则 time（逐位置恒定）会盖掉 action 的逐位置信息，见 model.embed_suffix 注释。
-    time_emb_scale: float = 0.1
 
     @property
     def proj_width(self) -> str:
@@ -89,6 +101,32 @@ class TinyVLAConfig:
     @property
     def num_patches(self) -> int:
         return self.patches_per_side ** 2
+
+    @property
+    def joint_layout(self) -> list:
+        """每个关节在拼接向量中的 (起始位置, 真实维度)，用于构造 joint_mask。
+
+        上游构造方式（pad_and_concat）：
+            action_joints_pad.append(F.pad(torch.ones(真实维), (0, pad_len)))
+        所以关节内部为对齐 joints_max_dim 补的零，在 joint_mask 里也是 False。
+        robotwin → [(0, 12), (14, 2)]，前 16 位为
+            [T×12, F×2, T×2, F×14]  (后 14 个是 max_action_dim=32 的 padding)
+        """
+        layout, start = [], 0
+        data_dims = dict(self.joint_data_dims)
+        for name, maxd in self.joint_max_dims:
+            layout.append((start, data_dims[name]))
+            start += maxd
+        return layout
+
+    @property
+    def patch_flat_dim(self) -> int:
+        """每个 patch 展平后的维度 = in_ch * temporal_patch * patch * patch。
+
+        上游：3 * 2 * 14 * 14 = 1176。这是 image_processor 输出的最后一维。
+        """
+        return (self.vision_in_channels * self.temporal_patch_size
+                * self.patch_size * self.patch_size)
 
     @property
     def tokens_per_camera(self) -> int:

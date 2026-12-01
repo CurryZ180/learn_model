@@ -125,18 +125,53 @@ def resize_with_pad(img: torch.Tensor, height: int, width: int, pad_value: float
     return F.pad(img, (pad_w, 0, pad_h, 0), value=pad_value)
 
 
-def prepare_images(images: list[torch.Tensor], cfg: TinyVLAConfig, pad_value: float = 0.0):
-    """把多相机图像堆成 (n_cam, 3, 224, 224) + (n_cam,) mask。
+def to_patch_sequence(img: torch.Tensor, cfg: TinyVLAConfig) -> torch.Tensor:
+    """把 (3, H, W) 图像变成上游 image_processor 输出的 patch 序列。
 
-    上游语义：缺失相机填零且 mask=False，使模型知道"这个视角不存在"。
+    这是**维度是否与上游一致的关键一步**。上游交给模型的不是原始图像，
+    而是展平的 patch 序列 `(num_patches, 1176)`：
+
+        224×224 图，patch=14 → 16×16 = 256 个 patch
+        每个 patch 展平 = in_ch(3) × temporal_patch(2) × 14 × 14 = 1176
+
+    静态图像在 temporal 维上复制一份（temporal_patch_size=2），
+    与 Qwen2.5-VL 处理单帧的方式一致。
+
+    真实使用时这一步由 `AutoImageProcessor`（Qwen2.5-VL 的
+    `Qwen2_5_VLImageProcessor`）完成，它还会做归一化与 smart_resize。
+    这里手写等价变换，让你能看清 1176 是从哪来的。
+
+    Returns:
+        (256, 1176) float32
+    """
+    p = cfg.patch_size
+    side = cfg.patches_per_side
+    # (3, 224, 224) → (3, 16, 14, 16, 14) → (16*16, 3, 14, 14)
+    patches = img.view(cfg.vision_in_channels, side, p, side, p)
+    patches = patches.permute(1, 3, 0, 2, 4)                  # (16, 16, 3, 14, 14)
+    patches = patches.reshape(side * side, cfg.vision_in_channels, p, p)
+    # temporal 维复制：Conv3d 的 kernel 第二维是 2
+    patches = patches.unsqueeze(1).expand(-1, cfg.temporal_patch_size, -1, -1, -1)
+    # (256, 2, 3, 14, 14) → 展平成 (256, 1176)，注意顺序与 Conv3d 输入一致
+    patches = patches.permute(0, 2, 1, 3, 4).reshape(side * side, cfg.patch_flat_dim)
+    return patches
+
+
+def prepare_images(images: list[torch.Tensor], cfg: TinyVLAConfig, pad_value: float = 0.0):
+    """多相机图像 → (n_cam, 256, 1176) patch 序列 + (n_cam,) mask。
+
+    上游语义：
+      * 缺失相机填零且 mask=False，让模型知道这个视角不存在；
+      * 每张图 resize+pad 到 224×224 后过 image_processor。
     """
     out, masks = [], []
     for img in images:
         if img is None:
-            out.append(torch.zeros(3, cfg.image_size, cfg.image_size))
+            out.append(torch.zeros(cfg.num_patches, cfg.patch_flat_dim))
             masks.append(False)
         else:
-            out.append(resize_with_pad(img, cfg.image_size, cfg.image_size, pad_value))
+            resized = resize_with_pad(img, cfg.image_size, cfg.image_size, pad_value)
+            out.append(to_patch_sequence(resized, cfg))
             masks.append(True)
     return torch.stack(out, dim=0), torch.tensor(masks, dtype=torch.bool)
 
@@ -219,14 +254,19 @@ class SyntheticVLADataset(Dataset):
         self.num_samples = num_samples
         self.norm_type = norm_type
         self.rng = np.random.default_rng(seed)
-        self._episodes = [self._generate_episode(i) for i in range(num_samples)]
-        # 预先把图像 resize/pad 好并缓存 —— 与上游 dataloader 的预处理思想一致，
-        # 避免每个 step 重复做插值（否则 CPU 上会慢 3 倍）。内存换速度。
+        self._episodes = {}
+        # 只缓存**已经转成 patch 序列**的图像（每个样本 3.4MB），
+        # 不缓存原始 224x224 图（每样本也是 0.6MB 但还要多做一次变换）。
+        # 注意不要一次性预生成全部样本：256 样本 × 3 相机 × 224×224 会吃掉 GB 级内存，
+        # 在 23G 内存的机器上会 OOM（实测 exit 137）。
         self._image_cache = {}
 
         # 用全部样本算归一化统计量 —— 对应上游 Step 3「Compute Norm Statistics」
-        all_actions = np.concatenate([e.actions for e in self._episodes], axis=0)
-        all_states = np.stack([e.state for e in self._episodes], axis=0)
+        # 这里只取 state/actions，不涉及图像，所以不会占大内存
+        all_eps = [self._generate_episode(i) for i in range(num_samples)]
+        all_actions = np.concatenate([e.actions for e in all_eps], axis=0)
+        all_states = np.stack([e.state for e in all_eps], axis=0)
+        del all_eps
         self.norm_stats = compute_norm_stats(all_actions, all_states)
         self.normalizer = Normalizer(self.norm_stats, norm_type)
 
@@ -251,14 +291,18 @@ class SyntheticVLADataset(Dataset):
         cfg = self.cfg
         rng = np.random.default_rng(1000 + idx)
 
-        # ---- 当前状态：14 维（左臂 6 + 右臂 6 + 左夹爪 1 + 右夹爪 1）----
-        state = rng.uniform(-1, 1, size=14).astype(np.float32)
-        state[12:] = rng.uniform(0, 1, size=2).astype(np.float32)   # 夹爪 [0,1]
+        # ---- 当前状态：16 维统一空间 ----
+        # 布局：arm.position 占 [0:14]（其中 [12:14] 是 pad，因为数据只有 12 维），
+        #       effector.position 占 [14:16]
+        state = rng.uniform(-1, 1, size=cfg.padded_dim).astype(np.float32)
+        state[12:14] = 0.0                                          # arm 的 padding 位恒 0
+        state[14:16] = rng.uniform(0, 1, size=2).astype(np.float32)  # 夹爪 [0,1]
 
         # ---- 规律 1：delta 是 state 的固定非线性函数 ----
         # 用 sin/cos 制造非平凡但可拟合的关系（线性模型无法拟合，能验证 MLP 有效）
         delta = 0.35 * np.sin(state * 2.0) + 0.15 * np.cos(state * 3.0)
-        delta[12:] = 0.3 * (1.0 - state[12:])      # 夹爪趋向闭合
+        delta[12:14] = 0.0                          # padding 位不产生运动
+        delta[14:16] = 0.3 * (1.0 - state[14:16])   # 夹爪趋向闭合
 
         t = np.linspace(0, 1, cfg.chunk_size, dtype=np.float32)[:, None]
         actions = (state[None, :] + t * delta[None, :]).astype(np.float32)
@@ -270,6 +314,16 @@ class SyntheticVLADataset(Dataset):
         #   2) 图像通路真实参与前向（不是摆设），可以观察 img_masks 的作用。
         # 真实 LeRobot 数据里 visual 携带 state 看不到的信息（物体位置），
         # 结构相同，只是相关性更弱。
+        return SynthEpisode(
+            images=None,          # 图像改为按需生成，见 _make_images
+            state=state,
+            actions=actions,
+            task="pick up the object and place it in the box",
+        )
+
+    def _make_images(self, state: np.ndarray) -> list:
+        """按需生成 3 张相机图像（每张 3x224x224）。"""
+        cfg = self.cfg
         imgs = []
         for cam in range(cfg.num_cameras):
             base = torch.zeros(3, cfg.image_size, cfg.image_size)
@@ -286,43 +340,50 @@ class SyntheticVLADataset(Dataset):
             base[1] = yy * 0.3
             base[2] = xx * 0.3
             imgs.append(base)
-
-        return SynthEpisode(
-            images=imgs,
-            state=state,
-            actions=actions,
-            task="pick up the object and place it in the box",
-        )
+        return imgs
 
     def __len__(self) -> int:
         return self.num_samples
 
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
         cfg = self.cfg
+        if idx not in self._episodes:
+            self._episodes[idx] = self._generate_episode(idx)
         ep = self._episodes[idx]
 
-        # ---- 1) 归一化（对应 FeatureTransform.apply 的 normalizer 步骤）----
+        # ---- 1) 逐关节归一化 + 按 joints_max_dim 补齐 + 拼接 ----
+        # 严格复刻上游 pad_and_concat：
+        #   arm     : 12 维数据 → normalize → F.pad 到 14（补 2 个零）
+        #   effector:  2 维数据 → normalize → 已是 2 维
+        #   拼接     → 16 维，其中 [12:14] 是 arm 的 padding 零
         a_arm = self.normalizer.normalize(ep.actions[:, :12], "action.arm.position")
         a_eff = self.normalizer.normalize(ep.actions[:, 12:14], "action.effector.position")
-        actions = np.concatenate([a_arm, a_eff], axis=1)          # (50, 14)
+        actions = np.concatenate(
+            [a_arm, np.zeros((cfg.chunk_size, 2), dtype=np.float32), a_eff], axis=1
+        )                                                          # (50, 16)
 
         s_arm = self.normalizer.normalize(ep.state[:12], "observation.state.arm.position")
         s_eff = self.normalizer.normalize(ep.state[12:14], "observation.state.effector.position")
-        state = np.concatenate([s_arm, s_eff], axis=0)            # (14,)
+        state = np.concatenate([s_arm, np.zeros(2, dtype=np.float32), s_eff], axis=0)  # (16,)
 
         # ---- 2) pad 到 max_state_dim / max_action_dim（上游 prepare_state/action）----
         state_pad = np.zeros(cfg.max_state_dim, dtype=np.float32)
-        state_pad[: cfg.real_action_dim] = state
+        state_pad[: cfg.padded_dim] = state
         action_pad = np.zeros((cfg.chunk_size, cfg.max_action_dim), dtype=np.float32)
-        action_pad[:, : cfg.real_action_dim] = actions
+        action_pad[:, : cfg.padded_dim] = actions
 
         # ---- 3) joint_mask：区分真实维与 padding（上游 prepare_joint_pad）----
+        # 注意：上游的 joint_mask **不是**简单的前 N 位 True。
+        # robotwin 的实际情况：arm.position 数据 12 维但要补到 14 →
+        #   [0:12] True（arm 真实）, [12:14] False（arm 的 pad）, [14:16] True（effector）
         joint_mask = np.zeros(cfg.max_action_dim, dtype=bool)
-        joint_mask[: cfg.real_action_dim] = True
+        for start, n in cfg.joint_layout:
+            joint_mask[start:start + n] = True
 
-        # ---- 4) 图像（带缓存，避免每步重复 resize）----
+        # ---- 4) 图像：按需生成 → 转 patch 序列 → 缓存 ----
+        # 缓存的是 (3, 256, 1176) 的 patch 序列，每样本约 3.4MB
         if idx not in self._image_cache:
-            self._image_cache[idx] = prepare_images(ep.images, cfg)
+            self._image_cache[idx] = prepare_images(self._make_images(ep.state), cfg)
         images, img_masks = self._image_cache[idx]
 
         # ---- 5) 语言 ----

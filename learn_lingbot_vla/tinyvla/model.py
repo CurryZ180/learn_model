@@ -120,55 +120,93 @@ def apply_rope(x: torch.Tensor, positions: torch.Tensor, max_wavelength: float =
 # 视觉编码器（Qwen2.5-VL vision tower 的简化）
 # ==========================================================================
 class VisionEncoder(nn.Module):
-    """patch embed → ViT 若干层 → spatial merge。
+    """Qwen2.5-VL vision tower 的简化版。
 
-    维度走查（224, patch=14, merge=2）：
-        图像 (B,3,224,224)
-        → patch embed (conv 14x14 stride 14)  (B, 256, vision_hidden)   # 16x16=256
-        → 2 层 Transformer                     (B, 256, vision_hidden)
-        → spatial merge 2x2（相邻 4 个 patch 拼接）
-                                               (B, 64,  4*vision_hidden)
-        → 线性投到 vlm_hidden                  (B, 64,  vlm_hidden)
+    **输入格式与上游一致**：不是原始 RGB 图像，而是 image_processor 展平后的
+    patch 序列 `(n_img, 256, 1176)`。
 
-    这正是上游每个相机产出 64 个视觉 token 的来源。
+    为什么是 1176？
+    --------------
+    上游 `Qwen2_5_VisionPatchEmbed` 用 `nn.Conv3d(in=3, out=embed_dim,
+    kernel=[temporal_patch_size, patch, patch], stride=同)`，其中
+    temporal_patch_size=2、patch=14。所以每个 patch 在进入 conv 前要展平成
+        in_channels * temporal_patch_size * patch * patch
+      = 3 * 2 * 14 * 14 = 1176
+    224/14 = 16 → 16² = 256 个 patch（静态图在 temporal 维复制一份）。
+
+    维度走查：
+        (n_img, 256, 1176)
+        → 重排成 (n_img, 3, 2, 14, 14) → Conv3d(3, vision_hidden, (2,14,14))
+        → (n_img, 256, vision_hidden)
+        → 2 层 ViT + 位置编码
+        → spatial merge 2×2（相邻 4 patch 拼接）
+        → (n_img, 64, 4*vision_hidden) → 线性投到 vlm_hidden
+        → (n_img, 64, vlm_hidden)
+
+    每相机 64 个 token，正是上游注释里 `768+48`、`image_token_size**2` 的来源。
     """
 
     def __init__(self, cfg: TinyVLAConfig):
         super().__init__()
         self.cfg = cfg
         h = cfg.vision_hidden
-        # 等价于把图像切成 patch 再线性映射
-        self.patch_embed = nn.Conv2d(3, h, kernel_size=cfg.patch_size, stride=cfg.patch_size)
+        # 对应上游 Conv3d(kernel_size=[temporal_patch_size, patch, patch])
+        self.patch_embed = nn.Conv3d(
+            cfg.vision_in_channels,
+            h,
+            kernel_size=(cfg.temporal_patch_size, cfg.patch_size, cfg.patch_size),
+            stride=(cfg.temporal_patch_size, cfg.patch_size, cfg.patch_size),
+        )
         self.pos_embed = nn.Parameter(torch.zeros(1, cfg.num_patches, h))
         nn.init.trunc_normal_(self.pos_embed, std=0.02)
 
         self.blocks = nn.ModuleList([_VisionBlock(h, cfg.num_heads, cfg.head_dim) for _ in range(cfg.vision_layers)])
         self.norm = RMSNorm(h, cfg.rms_norm_eps)
 
-        # spatial merge: 4 个相邻 patch 拼接后降维
+        # spatial merge: 4 个相邻 patch 拼接后降维（对应上游 Qwen2_5_VLPatchMerger）
         m = cfg.spatial_merge
-        self.merge_proj = nn.Linear(h * m * m, cfg.vlm_hidden)
-        # 上游把投影后的特征再除以 sqrt(text_hidden)，见 get_image_features
+        self.merge_norm = RMSNorm(h, cfg.rms_norm_eps)
+        self.merge_proj = nn.Sequential(
+            nn.Linear(h * m * m, h * m * m),
+            nn.GELU(),
+            nn.Linear(h * m * m, cfg.vlm_hidden),
+        )
+        # 上游 get_image_features 末尾会再除以 sqrt(text hidden size)
         self.scale = 1.0 / math.sqrt(cfg.vlm_hidden)
 
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
-        """pixel_values: (B*n, 3, 224, 224) → (B*n, 64, vlm_hidden)"""
-        b = pixel_values.shape[0]
-        side = self.cfg.patches_per_side
-        x = self.patch_embed(pixel_values)              # (B*n, h, 16, 16)
-        x = x.flatten(2).transpose(1, 2)                # (B*n, 256, h)
+        """pixel_values: (n_img, 256, 1176) → (n_img, 64, vlm_hidden)"""
+        cfg = self.cfg
+        n_img, num_patch, flat = pixel_values.shape
+        side = cfg.patches_per_side
+        p = cfg.patch_size
+
+        # 展平的 patch → (n_img, 3, 2, 14, 14)
+        # 然后 Conv3d(kernel=(2,14,14), stride=(2,14,14)) 每个 patch 独立卷积
+        # → (n_img, 256, h)
+        x = pixel_values.reshape(-1, cfg.vision_in_channels, cfg.temporal_patch_size, p, p)
+        x = self.patch_embed(x)                              # (n_img*256, h, 1, 1)
+        x = x.reshape(n_img, num_patch, self.cfg.vision_hidden)   # (n_img, 256, h)
+
+        # 加位置编码前必须检验 token 数与位置编码表长度一致
+        assert x.shape[1] == self.pos_embed.shape[1], (
+            f"patch 数不匹配: 输入 {x.shape[1]}, 位置编码 {self.pos_embed.shape[1]}"
+        )
         x = x + self.pos_embed
 
         for blk in self.blocks:
             x = blk(x)
         x = self.norm(x)
 
-        # ---- spatial merge: 16x16 → 8x8，每 2x2 块拼成 4h 维 ----
-        m = self.cfg.spatial_merge
-        x = x.view(b, side // m, m, side // m, m, -1)
-        x = x.permute(0, 1, 3, 2, 4, 5).contiguous()    # (B*n, 8, 8, m, m, h)
-        x = x.view(b, (side // m) ** 2, m * m * self.cfg.vision_hidden)
-        x = self.merge_proj(x)                          # (B*n, 64, vlm_hidden)
+        # ---- spatial merge: 16x16 → 8x8 ----
+        # 顺序与上游 Qwen2_5_VLPatchMerger 一致：先在**拼接前**对 h 维做 RMSNorm，
+        # 拼接成 4h 维后再过 MLP。若把 norm 放在拼接后，维度会对不上。
+        m = cfg.spatial_merge
+        x = self.merge_norm(x)                               # 仍是 (n, 256, h)
+        x = x.view(n_img, side // m, m, side // m, m, self.cfg.vision_hidden)
+        x = x.permute(0, 1, 3, 2, 4, 5).contiguous()         # (n, 8, 8, m, m, h)
+        x = x.view(n_img, (side // m) ** 2, m * m * self.cfg.vision_hidden)
+        x = self.merge_proj(x)                               # (n_img, 64, vlm_hidden)
         return x * self.scale
 
 
@@ -306,18 +344,29 @@ class TinyVLA(nn.Module):
     def embed_prefix(self, images, img_masks, lang_tokens, lang_masks):
         """图像 + 语言 token 合并成 prefix。
 
-        上游 embed_prefix: (b,3,3,224,224) → (b, 192, hidden) + (b,72,hidden) → (b,264,hidden)
+        **与上游一致**：输入是 patch 序列而不是原始图像。
+            上游 `embed_prefix`（v1 modeling_lingbot_vla.py:1560-1600）：
+                images: (b, n_cam, 256, 1176)
+                img_emb = embed_image(images)            → (b*n_cam, 64, vlm_hidden)
+                img_emb = rearrange(..., "(b n) l d -> b (n l) d")
+                lang_emb = embed_language_tokens(...)     → (b, 72, vlm_hidden)
+                embs = cat([img_emb, lang_emb], dim=1)    → (b, 192+72=264, vlm_hidden)
+                pad_masks = cat([img_masks重复64次, lang_masks])
+                att_masks = zeros(...)  # prefix 双向
+
+        维度：(b, 3, 256, 1176) → (b, 264, H)
         """
         cfg = self.cfg
-        b, n, c, h, w = images.shape
-        img_emb = self.vision(images.reshape(b * n, c, h, w))       # (b*n, 64, H)
-        img_emb = img_emb.view(b, n * cfg.tokens_per_camera, -1)    # (b, 192, H)
+        b, n, num_patch, flat = images.shape
+        img_emb = self.vision(images.reshape(b * n, num_patch, flat))   # (b*n, 64, H)
+        img_emb = img_emb.view(b, n * cfg.tokens_per_camera, -1)        # (b, 192, H)
 
-        lang_emb = self.lang_embed(lang_tokens)                      # (b, 72, H)
+        lang_emb = self.lang_embed(lang_tokens)                          # (b, 72, H)
 
-        embs = torch.cat([img_emb, lang_emb], dim=1)                 # (b, 264, H)
+        embs = torch.cat([img_emb, lang_emb], dim=1)                     # (b, 264, H)
+        # 每张图的 mask 复制 tokens_per_camera 次，再与语言 mask 拼接
         img_masks_rep = img_masks.unsqueeze(-1).expand(-1, -1, cfg.tokens_per_camera).reshape(b, -1)
-        pad_masks = torch.cat([img_masks_rep, lang_masks], dim=1)    # (b, 264)
+        pad_masks = torch.cat([img_masks_rep, lang_masks], dim=1)        # (b, 264)
 
         # prefix 双向注意 → att_masks 全 0（上游注释：zeros means bidirection）
         att_masks = torch.zeros((b, embs.shape[1]), device=embs.device, dtype=torch.bool)
@@ -327,45 +376,54 @@ class TinyVLA(nn.Module):
     def embed_suffix(self, state, noisy_actions, timestep):
         """state + 带噪 action + 时间步 → suffix。
 
-        上游 embed_suffix: state (b,32) → 1 token；actions (b,50,32) → 50 token；
-        合计 51 token。输出宽度 proj_width=768（本实现为 expert_hidden）。
+        **逐行对应上游** `modeling_lingbot_vla.py:1626-1665`（v1）与
+        `lingbot_vla/modeling_lingbot_vla.py:1126-1165`（v2），不做任何改写：
 
-        ⚠️ 这里有个**容易踩的坑**（也是上游能成立的前提）：
-        `action_time_mlp` 是 [action_emb, time_emb] 拼接后过 MLP。time_emb 对
-        所有 50 个位置完全相同（逐位置无差异），而 action 信号携带 x_t 的逐位置
-        信息。如果 time_emb 幅度过大，MLP 输出会被"常数项"主导，**逐位置差异被
-        冲掉**——实测跨位置 std 会从 0.49 掉到 0.035，模型于是学不会任何东西
-        （loss 卡在"预测常数"的下限）。
+        上游原文（v1）:
+            state_emb = self.state_proj(state)
+            time_emb  = create_sinusoidal_pos_embedding(timestep, proj_width, 4e-3, 4.0)
+            action_emb = self.action_in_proj(noisy_actions)
+            time_emb = einops.repeat(time_emb, "b d -> b n d", n=action_emb.shape[1])
+            action_time_emb = torch.cat([action_emb, time_emb], dim=-1)
+            action_time_emb = self.action_time_mlp_in(action_time_emb)
+            action_time_emb = F.silu(action_time_emb)
+            action_time_emb = self.action_time_mlp_out(action_time_emb)
+            embs = torch.cat([state_emb[:, None], action_time_emb], dim=1)
+            pad_masks = torch.ones((bsize, action_time_dim + 1), dtype=torch.bool)
+            att_masks = torch.zeros((bsize, action_time_dim + 1), dtype=torch.bool)
+            att_masks[:, :2] = True
 
-        修正：把 time_emb 按比例缩小后再拼接，保证 action 的逐位置信号在融合后
-        仍然是主导项。上游用 proj_width=768 且 action_in_proj 是满秩映射，
-        逐位置信息保留得更好；tiny 版宽度小，必须显式控制这个比例。
+        ⚠️ 曾经踩的坑（已修正，保留记录以警醒）：
+        我一度以为「time_emb 对 50 个位置完全相同，两层 MLP 会把逐位置信息抹平」
+        并据此加了一条 `action_time_emb = action_time_emb + action_emb` 的残差。
+        这个判断是**错的**：
+          * 未训练时 suffix 的跨位置 std 确实会从 0.49 掉到 0.035，但那只是
+            随机初始化的自然结果，不代表信息丢失；
+          * 训练后网络会**自己学会**放大逐位置信号（实测 std 从 0.035 长到 4.94）；
+          * 忠实复现上游写法后，训练完全正常（400 步 loss 0.476），不需要任何 hack。
+        教训：**判断"是否有 bug"必须看训练后的行为，不能看未训练网络的中间统计量。**
         """
         cfg = self.cfg
         b = state.shape[0]
 
         state_emb = self.state_proj(state).unsqueeze(1)                      # (b, 1, E)
 
+        # 正弦位置编码，min_period=4e-3, max_period=4.0（与上游字面一致）
         time_emb = create_sinusoidal_pos_embedding(
             timestep, cfg.expert_hidden, min_period=4e-3, max_period=4.0, device=state.device
         )                                                                    # (b, E)
-        action_emb = self.action_in_proj(noisy_actions)                      # (b, 50, E)
-        # 关键：time 编码只应提供"全局相位"信息，不能让它的幅度压过逐位置 action 信号
-        time_emb = time_emb.unsqueeze(1).expand(-1, action_emb.shape[1], -1)
-        action_time_emb = torch.cat([action_emb, time_emb * cfg.time_emb_scale], dim=-1)
-        action_time_emb = self.action_time_mlp_out(F.silu(self.action_time_mlp_in(action_time_emb)))
 
-        # 残差保底：把 action_emb 直接加回融合结果。
-        # 上游宽度 768 时，两层 MLP 对逐位置信号的保持已经够好；tiny 版宽度小、
-        # 层数少，MLP 会把 [action, time] 融合成近似"只含 time 的常数"，实测逐位置
-        # std 从 0.49 塌到 0.034，导致模型完全学不会 per-position 的噪声方向。
-        # 加这条残差后，逐位置信息被显式保留，模型才能拟合 u_t。
-        action_time_emb = action_time_emb + action_emb
+        action_emb = self.action_in_proj(noisy_actions)                      # (b, 50, E)
+        time_emb = time_emb.unsqueeze(1).expand(-1, action_emb.shape[1], -1)
+        action_time_emb = torch.cat([action_emb, time_emb], dim=-1)          # (b, 50, 2E)
+        action_time_emb = self.action_time_mlp_in(action_time_emb)
+        action_time_emb = F.silu(action_time_emb)
+        action_time_emb = self.action_time_mlp_out(action_time_emb)          # (b, 50, E)
 
         embs = torch.cat([state_emb, action_time_emb], dim=1)                # (b, 51, E)
         pad_masks = torch.ones((b, embs.shape[1]), device=state.device, dtype=torch.bool)
 
-        # 关键：前 2 个位置（state 与第一个 action token）标 1，其余 0
+        # 前 2 个位置（state 与第一个 action token）标 1，其余 0：与上游一致
         att_masks = torch.zeros((b, embs.shape[1]), device=state.device, dtype=torch.bool)
         att_masks[:, :2] = True
         return embs, pad_masks, att_masks
