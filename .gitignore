@@ -1,0 +1,59 @@
+# ---- 操作系统 / 编辑器 ----
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~
+
+# ---- Python ----
+__pycache__/
+*.py[codz]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+.venv/
+venv/
+env/
+.python-version
+
+# ---- Jupyter ----
+.ipynb_checkpoints/
+
+# ---- 深度学习产物（体积大，不入库）----
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+*.engine
+*.h5
+*.pkl
+runs/
+outputs/
+output/
+wandb/
+lightning_logs/
+checkpoints/
+logs/
+*.log
+
+# ---- 数据与缓存 ----
+data/
+datasets/
+cache/
+.cache/
+hf_cache/
+*.hdf5
+*.zarr
+
+# ---- 环境与密钥 ----
+.env
+.env.*
+*.key
+secrets.yaml
+secrets.yml
