@@ -42,7 +42,13 @@ UPSTREAM_V2 = {
     "num_denoise_steps": (10, "LingbotVLAConfig.num_steps"),
     "vlm_num_heads": (16, "Qwen3-VL-4B: num_attention_heads=16"),
     "vlm_head_dim": (128, "Qwen3-VL-4B: head_dim=128"),
-    "action_num_attention_heads": (32, "LingbotVLAV2Config: action_num_attention_heads=32（v1 是 16）"),
+    # 【审计修正 P3】这一项**故意不与上游配置值 32 对齐**：
+    # 上游 robotwin.yaml 写 action_num_attention_heads=32，但 VLM 侧是 Qwen3-VL-4B，
+    # 其原生头数在仓库内无法确认（缺 model config 实文件）-> 证据不足。
+    # 而 modeling_lingbot_vla_v2.py:331-355 的 torch.cat(q, dim=1) 要求两路
+    # num_heads 相等，否则直接报错。教学版选择「两边同头数」(16) 以保证结构自洽，
+    # 这是可验证的正确选择；32 头保留为待证实的上游取值。
+    "action_num_attention_heads": (16, "审计 P3：必须 == vlm_num_heads（cat(dim=1) 硬约束）；上游配置值 32 待证实"),
     "action_head_dim": (128, "LingbotVLAV2Config: action_head_dim=128"),
     "token_num_experts": (32, "robotwin.yaml: token_num_experts (教学版缩到 8)"),
     "token_top_k": (4, "robotwin.yaml: token_top_k=4"),

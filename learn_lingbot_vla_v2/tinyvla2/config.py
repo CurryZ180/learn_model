@@ -55,16 +55,41 @@ class TinyVLA2Config:
     joint_max_dims: tuple = (("arm.position", 14), ("effector.position", 2))
     joint_data_dims: tuple = (("arm.position", 12), ("effector.position", 2))
 
-    # ---------------- v2 关键变化 1：动作专家有独立的 attention 配置 ----------------
-    # v1 里 expert 与 VLM 共用 16 头；v2 明确拆开，expert 用 32 头。
-    # 注意 32 * 128 = 4096 ≠ 2560，所以 v2 **不再靠 num_heads*head_dim 对齐**，
-    # 而是靠 attention 前的显式投影 + 拼接后的统一注意力（见 model.py 注释）。
+    # ---------------- attention 头数 ----------------
+    # 【审计修正 P3】原 v2 教学版让 VLM=16 头、expert=32 头，并靠把 VLM 线性投影
+    # 到 32 头空间来"拼上"。经核对上游源码，这是错的：
+    #
+    #   modeling_lingbot_vla_v2.py:331-355
+    #       q = models[i].layers[layer_idx](hidden_states, compute_kqv=True)  # (B,L,H,D)
+    #       query_states = torch.cat(query_states, dim=1)   # dim=1 是序列维
+    #   → cat(dim=1) 要求 q 的 dim=2（num_heads）完全相等，否则直接报错：
+    #       "Sizes of tensors must match except in dimension 1.
+    #        Expected size 16 but got size 32"
+    #
+    # 上游配置里 action_num_attention_heads=32（configuration_lingbot_vla.py:185），
+    # 而 Qwen3-VL-4B 的原生头数在仓库内无法确认（缺 model config 实文件）——证据不足。
+    # 因此上游要么本来两边相等，要么另有对齐机制，两种情况教学版原来的做法都不对。
+    #
+    # 修正方式：强制两边同头数（与 v1 的已验证结构一致），并把 32 头保留为
+    # 「若上游确认 VLM 也是 32 头则可整体切换」的可选项。
     vlm_num_heads: int = 16
     vlm_num_kv_heads: int = 2
     vlm_head_dim: int = 128
-    action_num_attention_heads: int = 32
+    action_num_attention_heads: int = 16   # 必须 == vlm_num_heads（cat(dim=1) 的硬约束）
     action_num_key_value_heads: int = 2
     action_head_dim: int = 128
+
+    def __post_init__(self):
+        # 硬约束：两路 q 要在序列维拼接，num_heads 与 head_dim 必须一致。
+        # 这是上游 cat(dim=1) 的隐含前提，写在这里防止再次配错。
+        assert self.vlm_num_heads == self.action_num_attention_heads, (
+            f"vlm_num_heads({self.vlm_num_heads}) 必须等于 "
+            f"action_num_attention_heads({self.action_num_attention_heads})，"
+            "否则无法按上游方式在序列维拼接 q/k/v"
+        )
+        assert self.vlm_head_dim == self.action_head_dim, (
+            f"vlm_head_dim({self.vlm_head_dim}) 必须等于 action_head_dim({self.action_head_dim})"
+        )
 
     # ---------------- v2 关键变化 2：MoE 动作专家 ----------------
     use_moe: bool = True

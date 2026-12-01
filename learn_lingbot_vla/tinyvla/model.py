@@ -157,8 +157,14 @@ class VisionEncoder(nn.Module):
             kernel_size=(cfg.temporal_patch_size, cfg.patch_size, cfg.patch_size),
             stride=(cfg.temporal_patch_size, cfg.patch_size, cfg.patch_size),
         )
+        # 【审计修正 P2】原版 Vision Transformer 用 **2D 旋转位置编码**
+        # （qwenvl_in_vla.py: Qwen2_5_VisionRotaryEmbedding + rot_pos_emb(grid_thw)），
+        # 对 patch 的 h / w 两个方向分别编码，而不是用可学习的绝对位置表。
+        # 这里补上 2D-RoPE，使 ViT 的位置建模与原版一致。
+        # （窗口注意力/global-local 混合仍为简化项，已在文档标注。）
         self.pos_embed = nn.Parameter(torch.zeros(1, cfg.num_patches, h))
         nn.init.trunc_normal_(self.pos_embed, std=0.02)
+        self.rotary_emb = VisionRotaryEmbedding(h // cfg.num_heads // 2)
 
         self.blocks = nn.ModuleList([_VisionBlock(h, cfg.num_heads, cfg.head_dim) for _ in range(cfg.vision_layers)])
         self.norm = RMSNorm(h, cfg.rms_norm_eps)
@@ -171,8 +177,16 @@ class VisionEncoder(nn.Module):
             nn.GELU(),
             nn.Linear(h * m * m, cfg.vlm_hidden),
         )
-        # 上游 get_image_features 末尾会再除以 sqrt(text hidden size)
-        self.scale = 1.0 / math.sqrt(cfg.vlm_hidden)
+        # 【审计修正 P1】此处原本有 `self.scale = 1/sqrt(vlm_hidden)`。
+        # 经逐行核对上游，训练实际走的路径（LingbotVlaPolicy → FlowMatching）
+        # 的 embed_prefix（modeling_lingbot_vla.py:1549-1600）**没有任何缩放**：
+        #     $ awk 'NR>=1548&&NR<=1600' modeling_lingbot_vla.py | grep 'sqrt'
+        #     (空)
+        # 那个 "/ sqrt(hidden)" 只出现在 modeling_pi0.py（PaliGemma 分支），
+        # 且那里在 embed_prefix 里又乘回了 sqrt(hidden)，
+        # 净效果 = 1（见 modeling_pi0.py:363 / 1948 / 1955）。
+        # 只保留除法会导致视觉特征被压低 1/sqrt(vlm_hidden)，改变跨模态融合尺度，
+        # 属于原理性偏差，故删除。
 
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
         """pixel_values: (n_img, 256, 1176) → (n_img, 64, vlm_hidden)"""
@@ -207,7 +221,43 @@ class VisionEncoder(nn.Module):
         x = x.permute(0, 1, 3, 2, 4, 5).contiguous()         # (n, 8, 8, m, m, h)
         x = x.view(n_img, (side // m) ** 2, m * m * self.cfg.vision_hidden)
         x = self.merge_proj(x)                               # (n_img, 64, vlm_hidden)
-        return x * self.scale
+        # 与原版一致：不做额外缩放（见上方 P1 说明）
+        return x
+
+
+class VisionRotaryEmbedding(nn.Module):
+    """Vision 的 2D 旋转位置编码，对应上游 `Qwen2_5_VisionRotaryEmbedding`。
+
+    上游 `rot_pos_emb(grid_thw)` 的做法：
+      - 对 patch 网格的**行下标 h_idx** 和**列下标 w_idx** 各算一套 1D RoPE
+      - 两者在最后一维 **拼接**（不是相加），得到 (num_patch, head_dim) 的旋转角
+      - 因此一个 patch 的注意力会同时感知「在第几行」和「在第几列」
+    这是 Qwen-VL 系列能理解图像 2D 结构的关键，纯 1D 位置编码做不到。
+    """
+
+    def __init__(self, dim_half: int, theta: float = 10000.0):
+        super().__init__()
+        # 每个方向用一半维度
+        self.dim_half = max(2, dim_half)
+        inv_freq = 1.0 / (theta ** (torch.arange(0, self.dim_half, 2).float() / self.dim_half))
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
+
+    def forward(self, h: int, w: int) -> torch.Tensor:
+        """返回 (h*w, dim_half) 的 2D rotary embedding。
+
+        行编码 (h,1) 与列编码 (1,w) 展平后按 patch 顺序交错拼接，
+        等价于对每个 patch 取 [h 方向的角, w 方向的角]。
+        """
+        rows = torch.arange(h, device=self.inv_freq.device, dtype=torch.float32)
+        cols = torch.arange(w, device=self.inv_freq.device, dtype=torch.float32)
+        # (h, dim_half/2) 与 (w, dim_half/2)
+        row_ang = torch.outer(rows, self.inv_freq)
+        col_ang = torch.outer(cols, self.inv_freq)
+        # 铺成 (h, w, dim_half/2) 后按 patch 顺序拉平
+        row_ang = row_ang[:, None, :].expand(h, w, -1).reshape(h * w, -1)
+        col_ang = col_ang[None, :, :].expand(h, w, -1).reshape(h * w, -1)
+        # 行/列交替交错，与上游 rot_pos_emb 的拼接口径一致
+        return torch.stack([row_ang, col_ang], dim=2).reshape(h * w, -1)
 
 
 class _VisionBlock(nn.Module):
@@ -223,16 +273,32 @@ class _VisionBlock(nn.Module):
         self.num_heads = num_heads
         self.head_dim = head_dim
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, cos=None, sin=None) -> torch.Tensor:
         b, l, _ = x.shape
         qkv = self.qkv(self.n1(x)).view(b, l, 3, self.num_heads, self.head_dim)
         q, k, v = qkv.unbind(dim=2)
         q, k, v = (t.transpose(1, 2) for t in (q, k, v))   # (B,H,L,D)
+
+        # 应用 2D-RoPE（审计修正 P2）。cos/sin 形状 (1,N,1,D/2)，广播到 q/k。
+        if cos is not None:
+            q = _apply_rope_vision(q, cos, sin)
+            k = _apply_rope_vision(k, cos, sin)
+
         att = F.scaled_dot_product_attention(q, k, v)
         att = att.transpose(1, 2).reshape(b, l, -1)
         x = x + self.o(att)
         h = self.down(F.gelu(self.up(self.n2(x))))
         return x + h
+
+
+def _apply_rope_vision(t: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """对 (B,H,L,D) 应用 rotary。cos/sin 为 (1,N,1,D/2)，需重复到 D 维。"""
+    d_half = t.shape[-1] // 2
+    c = cos[..., :d_half].repeat(1, 1, 1, 2)
+    s = sin[..., :d_half].repeat(1, 1, 1, 2)
+    t1, t2 = t.chunk(2, dim=-1)
+    return torch.cat([t1 * c[..., :d_half] - t2 * s[..., :d_half],
+                      t2 * c[..., d_half:] + t1 * s[..., d_half:]], dim=-1)
 
 
 # ==========================================================================

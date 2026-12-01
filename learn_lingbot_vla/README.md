@@ -424,6 +424,53 @@ torch.set_num_threads(8)   # 显式限制，见 config.limit_threads()
 
 ---
 
+## 8.5 已修正的原理性偏差（对应审计报告 P1/P2）
+
+经逐行对照上游源码，本教学版原先有 2 处**原理性**偏差，已修正：
+
+### P1：图像/语言 embedding 缩放
+
+**原写法**（错）：在 PatchMerger 之后乘 `1/sqrt(vlm_hidden)`。
+
+**问题**：训练实际走的路径 `LingbotVlaPolicy → FlowMatching` 的 `embed_prefix`
+（`modeling_lingbot_vla.py:1549-1600`）**没有任何缩放**：
+
+```bash
+$ awk 'NR>=1548 && NR<=1600' modeling_lingbot_vla.py | grep 'sqrt'
+# (空)
+```
+
+那个「除以 sqrt(hidden)」只存在于 `modeling_pi0.py`（PaliGemma 分支），
+而且那里在 `embed_prefix` 里又乘回了 `sqrt(hidden)`，**净效果 = 1**：
+
+```python
+# modeling_pi0.py:363   图像 / sqrt(hidden)
+image_features = image_features / (self.config.text_config.hidden_size ** 0.5)
+# modeling_pi0.py:1948  又 × sqrt(hidden)
+img_emb = img_emb.to(dtype=dtype) * (img_emb.shape[-1] ** 0.5)
+```
+
+只保留除法会让视觉特征被压低，改变跨模态融合的尺度。
+
+**修正**：删除该缩放，与原版一致。
+
+### P2：Vision 内部缺少 2D-RoPE
+
+原版 Vision Transformer 用 **2D 旋转位置编码**（`qwenvl_in_vla.py` 的
+`Qwen2_5_VisionRotaryEmbedding` + `rot_pos_emb(grid_thw)`），对 patch 的
+**行、列两个方向分别编码**——这是 Qwen-VL 系列理解 2D 图像结构的关键。
+
+**修正**：补上 `VisionRotaryEmbedding`，行/列角交错拼接后应用到 q/k。
+
+> 仍保留的简化：Vision 内部的**窗口注意力 / global-local 混合**
+> （`fullatt_block_indexes=[7,15,23,31]`）未复现，已在审计报告中标注为
+> 「B 类：不改变整体框架但改变计算实现」。
+
+完整的逐项审计（含证据命令、问题分级、A/B/C/D 分类）见
+[`../AUDIT_蚂蚁灵波VLA教学版.md`](../AUDIT_蚂蚁灵波VLA教学版.md)。
+
+---
+
 ## 9. 学习建议
 
 按这个顺序做，每一步都有明确的"看到什么算懂了"：

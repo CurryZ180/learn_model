@@ -280,7 +280,8 @@ class VisionEncoder(nn.Module):
             nn.GELU(),
             nn.Linear(h * m * m, cfg.vlm_hidden),
         )
-        self.scale = 1.0 / math.sqrt(cfg.vlm_hidden)
+        # 【审计修正 P1】原版训练路径不做 embedding 缩放，此处同样不缩放。
+        # 详见 learn_lingbot_vla_v2/../AUDIT_蚂蚁灵波VLA教学版.md 的 P1 条目。
 
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
         cfg = self.cfg
@@ -299,7 +300,7 @@ class VisionEncoder(nn.Module):
         x = x.view(n_img, side // m, m, side // m, m, cfg.vision_hidden)
         x = x.permute(0, 1, 3, 2, 4, 5).contiguous()
         x = x.view(n_img, (side // m) ** 2, m * m * cfg.vision_hidden)
-        return self.merge_proj(x) * self.scale
+        return self.merge_proj(x)
 
 
 class _VisionBlock(nn.Module):
@@ -331,11 +332,10 @@ class JointBlockV2(nn.Module):
 
     与 v1 教学版的区别：
       * v1: 两路共用同一组 num_heads/head_dim（16×128），拼接后直接算注意力。
-      * v2: expert 用 32 头（`action_num_attention_heads=32`）。
-        两路仍各自投影后拼接，但注意力的 head 数取 expert 侧（32），
-        vlm 侧通过显式复制/投影对齐到 32 头。
-        这正是 v2 把 action 与 vlm 的 attention 配置拆开带来的后果——
-        **v2 不再依赖"两路 num_heads*head_dim 相同"这个 v1 的性质**。
+      * 【审计修正 P3】上游 `cat(dim=1)` 的隐含前提是两路 (num_heads, head_dim)
+        完全相等（q 形状 (B,L,H,D)，只有 L 维可不同）。原教学版曾让 VLM=16、
+        expert=32，再把 VLM 线性投影到 32 头硬拼——那是教学版自己发明的层，
+        原版没有。现已强制两边同头数，并在 config.__post_init__ 加断言。
 
       * v2 的 expert 每层 norm 换成 AdaRMSNorm（时间注入）。
     """
@@ -343,8 +343,10 @@ class JointBlockV2(nn.Module):
     def __init__(self, cfg: TinyVLA2Config):
         super().__init__()
         self.cfg = cfg
-        H = cfg.action_num_attention_heads      # 32
-        D = cfg.action_head_dim                 # 128
+        # 两路必须同头数（见 config.__post_init__ 的断言）
+        H = cfg.action_num_attention_heads
+        D = cfg.action_head_dim
+        assert H == cfg.vlm_num_heads and D == cfg.vlm_head_dim
         inner = H * D
 
         # ---- VLM 流：16 头 → 投影到 32 头的空间 ----

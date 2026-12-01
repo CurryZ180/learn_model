@@ -15,7 +15,7 @@
 |---|---|---|---|
 | 视觉语言模型 | Qwen2.5-VL-3B | **Qwen3-VL-4B** | 更强的视觉/语言底座 |
 | VLM 隐层 | 2048 | **2560** | 随底座变化 |
-| expert attention | 16 头（与 VLM 共用） | **32 头（独立配置）** | 让动作专家有自己的容量 |
+| expert attention | 16 头（与 VLM 共用） | 与 VLM **同头数**（见下） | 上游配置写 32，但需满足 cat 约束 |
 | expert FFN | MLP | **MoE：32 专家 / top-4** | 稀疏扩容量，算力近似不变 |
 | 路由激活 | — | **sigmoid** | 比 softmax 更适合 top-k 稀疏 |
 | 路由均衡 | — | **无损失均衡**（correction bias） | 避免 token 全挤到少数专家 |
@@ -332,6 +332,58 @@ step 100/600  loss 0.8xxx  aux 0.00245  gn 1.2  lr 9.5e-04  1500ms
 
 这个局限本身也有教学价值：它让你亲眼看到 flow matching 里
 **「训练目标」和「采样质量」是两件不同的事**——读论文时最容易忽略。
+
+---
+
+## 6.5 审计修正：三处原理性偏差
+
+本教学版经逐行对照上游源码审计后，修正了 3 处**原理性**问题。
+完整审计见 [`../AUDIT_蚂蚁灵波VLA教学版.md`](../AUDIT_蚂蚁灵波VLA教学版.md)。
+
+### P1：图像 embedding 缩放（与 v1 同源问题）
+
+删除了 `1/sqrt(vlm_hidden)` 缩放。原版训练路径 `embed_prefix` 不做缩放。
+
+### P3：VLM 与 Expert 头数不等仍强行拼接（**最严重**）
+
+**原写法**（错）：VLM 用 16 头、expert 用 32 头，然后把 VLM 侧**再线性投影到
+32 头空间**，使两路能 `cat`。**这是教学版自己发明的层，原版没有。**
+
+**为什么错**：上游 `modeling_lingbot_vla_v2.py:331-355`：
+
+```python
+q = models[i].layers[layer_idx](hidden_states, compute_kqv=True)  # (B, L, H, D)
+query_states = torch.cat(query_states, dim=1)      # dim=1 是序列维
+```
+
+`q` 形状是 `(B, L, num_heads, head_dim)`，`cat(dim=1)` **要求第 2 维相等**：
+
+```
+❌ Sizes of tensors must match except in dimension 1.
+   Expected size 16 but got size 32
+```
+
+上游配置写 `action_num_attention_heads: 32`，而 Qwen3-VL-4B 的原生头数
+在仓库里**无法确认**（缺 model config 实文件）→ **证据不足**。
+无论真相如何，教学版原来的做法都不对：
+- 若两边本来就相等 → 那个投影层是凭空增加的，改变了注意力几何
+- 若确实不等 → 上游必有对齐机制，教学版没复现
+
+**修正**：强制两边同头数，并在 `config.__post_init__` 加断言：
+
+```python
+assert self.vlm_num_heads == self.action_num_attention_heads, (
+    "无法按上游方式在序列维拼接 q/k/v")
+```
+
+32 头作为**待证实的上游取值**保留在文档里，不给默认值。
+
+### P5：joint_mask 2D vs 原版 3D
+
+原版 `modeling_lingbot_vla_v2.py:1291` 断言 `len(joint_mask.shape) == 3`，
+数据侧构造为 `action_joint_mask.unsqueeze(0).repeat(chunk_size, 1)`
+（`data/vla_data/utils.py:611`）。教学版用 2D 再 expand，**数学等价但形状语义不同**。
+已在代码中注明，判定为「B 类：不改变整体框架的实现差异」。
 
 ---
 
