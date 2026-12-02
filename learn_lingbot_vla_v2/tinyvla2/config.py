@@ -74,10 +74,12 @@ class TinyVLA2Config:
     # 「若上游确认 VLM 也是 32 头则可整体切换」的可选项。
     vlm_num_heads: int = 16
     vlm_num_kv_heads: int = 2
-    vlm_head_dim: int = 128
+    # 【第五阶段审计 P17】上游约定 head_dim = hidden // num_heads（VLM 无扩张）。
+    # 教学版原来写死 128，导致 vlm_hidden=256 时 q 输出 2048（8x 扩张）。
+    vlm_head_dim: int = 16          # = vlm_hidden(256) // vlm_num_heads(16)
     action_num_attention_heads: int = 16   # 必须 == vlm_num_heads（cat(dim=1) 的硬约束）
     action_num_key_value_heads: int = 2
-    action_head_dim: int = 128
+    action_head_dim: int = 16       # 必须 == vlm_head_dim（序列拼接硬约束）
 
     def __post_init__(self):
         # 硬约束：两路 q 要在序列维拼接，num_heads 与 head_dim 必须一致。
@@ -116,6 +118,8 @@ class TinyVLA2Config:
     expert_layers: int = 2
     vision_hidden: int = 128
     vision_layers: int = 2
+    # 【第五阶段审计 P16】上游 vision: head_dim = dim // num_heads 且 qkv = Linear(dim, dim*3)
+    vision_num_heads: int = 4
     vocab_size: int = 4096
     rms_norm_eps: float = 1e-6
 
@@ -130,6 +134,13 @@ class TinyVLA2Config:
     sequence_wise_loss_coeff: float = 1e-3
 
     # -------- 派生维度 --------
+    @property
+    def vision_head_dim(self) -> int:
+        """上游 vision attention 满足 head_dim = dim // num_heads。
+        （第五阶段审计 P16）
+        """
+        return self.vision_hidden // self.vision_num_heads
+
     @property
     def patches_per_side(self) -> int:
         return self.image_size // self.patch_size

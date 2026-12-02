@@ -283,7 +283,7 @@ python -m tinyvla2.train --steps 600 --optimizer adamw --out runs/v2_adamw
 
 ## 5. 实测结果
 
-tiny 预设（13.79M 参数，MoE-FFN 占 6.7%），CPU 约 1.9 秒/步，600 步约 20 分钟：
+tiny 预设（5.32M 参数），CPU 约 1.5 秒/步：
 
 | 指标 | 值 |
 |---|---|
@@ -468,6 +468,39 @@ v1 教学版**已经实现**了 KV cache（见 v1 README 8.6 节，等价性 2.2
 
 ---
 
+## 6.9 第五阶段审计修复：SwiGLU 与宽度比例（与 v1 同步）
+
+v2 同样存在 v1 的 FFN 结构问题，且**影响更大**（MoE 每个专家都是 FFN）：
+
+| 修复 | 内容 |
+|---|---|
+| **P14** | 全部 FFN 改回 **SwiGLU**：vision block、VLM FFN、8 个 MoE 路由专家、共享专家 |
+| **P16** | Vision attention 恢复 `qkv = Linear(dim, dim*3)`（`vision_num_heads*vision_head_dim == vision_hidden`） |
+| **P17** | `vlm_head_dim = vlm_hidden // vlm_num_heads = 16`，VLM 侧 q 输出等于 hidden（无扩张） |
+| **P15** | `patch_embed` 补 `bias=False` |
+
+上游依据：`Qwen2MoeRoutedExpertMLP` / `Qwen2MoeSharedExpertMLP`
+（`qwen2_action_expert.py:83-111`）与 `Qwen2MLP` 的 forward 完全相同：
+```python
+def forward(self, x):
+    return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+```
+
+**收益**：参数量 10.92M → **5.32M**，且全部 MoE 专家结构恢复上游形态。
+
+`mechanism_check.py` 已加入对应检验：
+```
+✓ MoE 全部 8 个路由专家是 SwiGLU
+✓ MoE 共享专家是 SwiGLU
+✓ 专家 gate_proj 置零后输出改变（门控真实参与）
+```
+
+> ⚠️ `verify_dims` 中 `head_dim` 的判据已从「绝对值 128」改为
+> **关系式 `num_heads*head_dim == hidden`** —— 128 来自上游 `2048/16`，
+> hidden 缩小时 head_dim 必须同比缩小，否则会误报。
+
+---
+
 ## 7. 代码地图：v2 教学版 ↔ 上游 v2
 
 | 教学版 | 上游 v2 | 说明 |
@@ -496,7 +529,7 @@ v1 教学版**已经实现**了 KV cache（见 v1 README 8.6 节，等价性 2.2
 | max dim | 32 | **55** |
 | prefix 注意力 | 双向 | **因果** |
 | 优化器 | AdamW | **Muon** |
-| 参数量 | 9.09M | 13.79M |
+| 参数量 | 4.0M | 5.32M |
 
 **建议阅读顺序**：先 v1（理解 flow matching 与双流结构）→ 再 v2（看增量）。
 两边的 `verify_dims` 都可以跑，对照着看维度表最直观。

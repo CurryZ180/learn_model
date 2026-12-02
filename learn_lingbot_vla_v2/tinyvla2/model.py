@@ -91,6 +91,26 @@ class AdaRMSNorm(nn.Module):
         return xf.to(dtype)
 
 
+class SwiGLU(nn.Module):
+    """对应上游 `Qwen2MLP` / `Qwen2MoeRoutedExpertMLP` / `Qwen2MoeSharedExpertMLP`
+    的 FFN 结构（三者代码完全相同）：
+
+        down_proj( act_fn(gate_proj(x)) * up_proj(x) )      # act_fn = SiLU
+
+    【第五阶段审计 P14】教学版此前把 FFN 写成 down(gelu(up(x)))，
+    丢掉门控且换了激活 —— 属系统性架构偏差，不是规模缩小。
+    """
+
+    def __init__(self, hidden: int, intermediate: int, bias: bool = False):
+        super().__init__()
+        self.gate_proj = nn.Linear(hidden, intermediate, bias=bias)
+        self.up_proj = nn.Linear(hidden, intermediate, bias=bias)
+        self.down_proj = nn.Linear(intermediate, hidden, bias=bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+
+
 def sample_beta(alpha: float, beta: float, bsize: int, device) -> torch.Tensor:
     """与上游一致：Beta(1.5, 1.0) 采样时间步。"""
     g1 = torch.rand((bsize,), device=device).pow(1 / alpha)
@@ -165,21 +185,15 @@ class MoEFFN(nn.Module):
         self.register_buffer("e_score_correction_bias", torch.zeros(self.num_experts))
 
         # 稀疏专家：每个专家是一个小 MLP
+        # 【第五阶段审计 P14】上游 Qwen2MoeRoutedExpertMLP 是 SwiGLU
         self.experts = nn.ModuleList([
-            nn.Sequential(
-                nn.Linear(hidden, cfg.token_moe_intermediate_size),
-                nn.GELU(),
-                nn.Linear(cfg.token_moe_intermediate_size, hidden),
-            )
+            SwiGLU(hidden, cfg.token_moe_intermediate_size, bias=False)
             for _ in range(self.num_experts)
         ])
 
         # 共享专家：所有 token 都走，保证基础能力
-        self.shared_expert = nn.Sequential(
-            nn.Linear(hidden, cfg.token_shared_intermediate_size),
-            nn.GELU(),
-            nn.Linear(cfg.token_shared_intermediate_size, hidden),
-        )
+        # 【第五阶段审计 P14】上游 Qwen2MoeSharedExpertMLP 同样是 SwiGLU
+        self.shared_expert = SwiGLU(hidden, cfg.token_shared_intermediate_size, bias=False)
         if cfg.use_shared_expert_gate:
             self.shared_expert_gate = nn.Linear(hidden, 1, bias=False)
 
@@ -261,19 +275,22 @@ class VisionEncoder(nn.Module):
         super().__init__()
         self.cfg = cfg
         h = cfg.vision_hidden
+        # 【第五阶段审计 P15】上游 Conv3d 为 bias=False
         self.patch_embed = nn.Conv3d(
             cfg.vision_in_channels, h,
             kernel_size=(cfg.temporal_patch_size, cfg.patch_size, cfg.patch_size),
             stride=(cfg.temporal_patch_size, cfg.patch_size, cfg.patch_size),
+            bias=False,
         )
         # 【复审修正 P2-b / P10】与 v1 同步：
         # 1) 删除 pos_embed —— 上游 Qwen3-VL vision tower 同样没有可学习位置编码，
         #    位置信息全部来自 2D-RoPE（Qwen3-VL 沿用了 Qwen2.5-VL 的 rot_pos_emb）。
         # 2) rotary_emb 维度用 head_dim // 2（上游 Qwen2_5_VisionRotaryEmbedding 口径）。
-        self.rotary_emb = VisionRotaryEmbedding(cfg.action_head_dim // 2)
+        self.rotary_emb = VisionRotaryEmbedding(cfg.vision_head_dim // 2)
 
         self.blocks = nn.ModuleList([
-            _VisionBlock(h, cfg.vlm_num_heads, cfg.vlm_head_dim) for _ in range(cfg.vision_layers)
+            _VisionBlock(h, cfg.vision_num_heads, cfg.vision_head_dim)
+            for _ in range(cfg.vision_layers)
         ])
         self.norm = RMSNorm(h, cfg.rms_norm_eps)
         m = cfg.spatial_merge
@@ -307,7 +324,7 @@ class VisionEncoder(nn.Module):
         full = self.rotary_emb(max_grid)                        # (max_grid, head_dim/2)
 
         rope = full[pos_ids].flatten(1)                        # (N, head_dim)
-        head_dim = cfg.action_head_dim
+        head_dim = cfg.vision_head_dim
         emb = torch.cat((rope, rope), dim=-1)[..., :head_dim]
         return emb.cos().unsqueeze(0).unsqueeze(2), emb.sin().unsqueeze(0).unsqueeze(2)
 
@@ -398,8 +415,8 @@ class _VisionBlock(nn.Module):
         self.qkv = nn.Linear(hidden, inner * 3)
         self.o = nn.Linear(inner, hidden)
         self.n2 = RMSNorm(hidden)
-        self.up = nn.Linear(hidden, hidden * 4)
-        self.down = nn.Linear(hidden * 4, hidden)
+        # 【第五阶段审计 P14】SwiGLU（上游 Qwen2_5_VLMLP）
+        self.mlp = SwiGLU(hidden, hidden * 4, bias=False)
         self.num_heads, self.head_dim = num_heads, head_dim
 
     def forward(self, x, cos=None, sin=None):
@@ -411,7 +428,8 @@ class _VisionBlock(nn.Module):
             q, k = _apply_rope_vision(q, k, cos, sin)
         att = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(b, l, -1)
         x = x + self.o(att)
-        return x + self.down(F.gelu(self.up(self.n2(x))))
+        # 【第五阶段审计 P14】SwiGLU（上游 Qwen2_5_VLMLP）
+        return x + self.mlp(self.n2(x))
 
 
 # ==========================================================================
@@ -446,8 +464,8 @@ class JointBlockV2(nn.Module):
         self.vlm_v = nn.Linear(cfg.vlm_hidden, cfg.vlm_num_kv_heads * D)
         self.vlm_o = nn.Linear(inner, cfg.vlm_hidden, bias=False)
         self.vlm_n2 = RMSNorm(cfg.vlm_hidden, cfg.rms_norm_eps)
-        self.vlm_up = nn.Linear(cfg.vlm_hidden, cfg.vlm_ffn)
-        self.vlm_down = nn.Linear(cfg.vlm_ffn, cfg.vlm_hidden)
+        # 【第五阶段审计 P14】SwiGLU（上游 Qwen2MLP）
+        self.vlm_mlp = SwiGLU(cfg.vlm_hidden, cfg.vlm_ffn, bias=False)
 
         # ---- Expert 流：32 头，norm 用 AdaRMSNorm（adanorm_time）----
         cond_dim = cfg.expert_hidden
@@ -466,11 +484,8 @@ class JointBlockV2(nn.Module):
         if cfg.use_moe:
             self.exp_ffn = MoEFFN(cfg)
         else:
-            self.exp_ffn = nn.Sequential(
-                nn.Linear(cfg.expert_hidden, cfg.expert_hidden * 2),
-                nn.GELU(),
-                nn.Linear(cfg.expert_hidden * 2, cfg.expert_hidden),
-            )
+            # 【第五阶段审计 P14】非 MoE 分支同样用 SwiGLU
+            self.exp_ffn = SwiGLU(cfg.expert_hidden, cfg.expert_hidden * 2, bias=False)
 
     def forward(self, vlm_x, exp_x, att_mask, position_ids, time_cond=None):
         cfg = self.cfg
@@ -506,7 +521,7 @@ class JointBlockV2(nn.Module):
 
         vlm_x = vlm_x + self.vlm_o(att[:, :lv])
         exp_x = exp_x + self.exp_o(att[:, lv:])
-        vlm_x = vlm_x + self.vlm_down(F.gelu(self.vlm_up(self.vlm_n2(vlm_x))))
+        vlm_x = vlm_x + self.vlm_mlp(self.vlm_n2(vlm_x))
 
         if cfg.use_moe:
             ffn_out, aux = self.exp_ffn(self.exp_n2(exp_x, time_cond))

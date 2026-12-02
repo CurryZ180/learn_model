@@ -41,7 +41,9 @@ UPSTREAM_V2 = {
     "suffix_len": (51, "1 state + 50 action"),
     "num_denoise_steps": (10, "LingbotVLAConfig.num_steps"),
     "vlm_num_heads": (16, "Qwen3-VL-4B: num_attention_heads=16"),
-    "vlm_head_dim": (128, "Qwen3-VL-4B: head_dim=128"),
+    # 【第五阶段审计 P17】head_dim 按关系式对齐（= hidden // num_heads），
+    # 上游 128 来自 2048/16；教学版 256/16=16
+    "vlm_head_dim": (16, "= vlm_hidden(256)//vlm_num_heads(16)，上游同关系式 2048/16=128"),
     # 【审计修正 P3】这一项**故意不与上游配置值 32 对齐**：
     # 上游 robotwin.yaml 写 action_num_attention_heads=32，但 VLM 侧是 Qwen3-VL-4B，
     # 其原生头数在仓库内无法确认（缺 model config 实文件）-> 证据不足。
@@ -49,7 +51,7 @@ UPSTREAM_V2 = {
     # num_heads 相等，否则直接报错。教学版选择「两边同头数」(16) 以保证结构自洽，
     # 这是可验证的正确选择；32 头保留为待证实的上游取值。
     "action_num_attention_heads": (16, "审计 P3：必须 == vlm_num_heads（cat(dim=1) 硬约束）；上游配置值 32 待证实"),
-    "action_head_dim": (128, "LingbotVLAV2Config: action_head_dim=128"),
+    "action_head_dim": (16, "必须 == vlm_head_dim（拼接硬约束）"),
     "token_num_experts": (32, "robotwin.yaml: token_num_experts (教学版缩到 8)"),
     "token_top_k": (4, "robotwin.yaml: token_top_k=4"),
     "router_activation": ("sigmoid", "robotwin.yaml: router_activation"),

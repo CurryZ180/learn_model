@@ -8,12 +8,12 @@
 ## 0. 先回答三个最常被问的问题
 
 **Q1：我没有 8 张 A100，能学吗？**
-能。训练流程的正确性与模型大小无关。本教学版用 8.75M 参数的「同构缩小版」，
+能。训练流程的正确性与模型大小无关。本教学版用 4.0M 参数的「同构缩小版」，
 在 CPU 上 ~1.2 秒/步，几分钟就能看到 loss 下降。**维度与上游完全一致**（见第 3 节）。
 
 **Q2：为什么要缩小模型，不能直接用 4B？**
 4B 模型光是加载就需要 ~8GB（bf16），前向一次要几十 GB 显存。CPU 上单步要几分钟，
-且无法验证你对流程的理解——你只会看到它卡住。缩小到 8.75M 后，**结构一一对应**，
+且无法验证你对流程的理解——你只会看到它卡住。缩小到 4.0M 后，**结构一一对应**，
 但能在 CPU 上迭代，学习效率更高。
 
 **Q3：这个教学版和真代码差在哪？**
@@ -408,7 +408,7 @@ torch.set_num_threads(8)   # 显式限制，见 config.limit_threads()
 1. **数据太"确定"**：每个 state 只对应一条轨迹，但训练时 noise 是逐元素独立
    随机的。flow matching 学的是**条件期望速度场** `E[noise-a | x_t,t]`，
    噪声完全不可预测时，这个期望会把轨迹细节平均掉。
-2. **模型容量**：9.09M 参数、2 层，要同时学会「从 state 推断 a」+「从 x_t 反解
+2. **模型容量**：4.0M 参数、2 层，要同时学会「从 state 推断 a」+「从 x_t 反解
    noise」两件事，600 步还不够。
 
 **所以这个教学版的定位是：让你把「数据 → 模型 → 损失 → 反传 → 采样」整条链路
@@ -689,6 +689,85 @@ python -m tinyvla.mechanism_check
 **教训**：
 > 「代码存在」≠「代码被执行」。
 > 「Shape 对得上」≠「机制正确」。
+
+---
+
+## 8.10 第五阶段审计修复：FFN 结构与宽度比例（P14 / P16 / P17 / P15）
+
+> 这一节记录的是**前四轮审计全部漏掉**的问题，也是最值得警惕的一类。
+
+### 问题：所有 FFN 都不是 SwiGLU
+
+上游 Qwen2MLP / Qwen2_5_VLMLP / MoE 专家 MLP 的 forward 完全相同：
+
+```python
+def forward(self, x):
+    return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+#                        ^^^^^^^^^^^^^^^^ 门控                    ^^^
+# act_fn = SiLU
+```
+
+也就是 **SwiGLU**（三门控结构）。教学版此前全部写成：
+
+```python
+h = self.down(F.gelu(self.up(x)))     # ❌ 无门控 + GELU
+```
+
+影响范围：Vision 每个 block、VLM 每层、Expert 每层、v2 每个 MoE 专家。
+
+**为什么前四轮没发现**：因为**输入输出维度完全一样**
+（`hidden → 4*hidden → hidden`），形状检查全部通过。
+一个 FFN 内部是 GELU-MLP 还是 SwiGLU，形状上看不出区别。
+
+### 另外两处宽度比例错误
+
+| 问题 | 上游约定 | 教学版原值 | 扩张 |
+|---|---|---|---|
+| Vision attention | `qkv = Linear(dim, dim*3)`（`num_heads*head_dim == dim`） | head_dim 独立取 128 | **16×** |
+| 主模型 VLM | `head_dim = hidden/num_heads`（q 输出 == hidden） | head_dim 写死 128 | **8×** |
+
+上游 VLM 的 q_proj 输出**等于** hidden（2048→2048，无扩张）；
+Expert 才显式扩张（768→2048）。教学版让两边都扩张，破坏了这一结构。
+
+### 修复
+
+1. 新增显式 `SwiGLU` 模块，替换全部 5 处 FFN
+2. `vision_head_dim = vision_hidden // vision_num_heads`（4×32=128）
+3. `head_dim = vlm_hidden // num_heads`（256/16=16），VLM 侧恢复 1.0×
+4. `patch_embed` 补 `bias=False`
+
+### 修复后的收益（意外的好结果）
+
+| 项 | 修复前 | 修复后 |
+|---|---|---|
+| 参数量 | 9.06 M | **4.00 M** |
+| 推理耗时 | 118 ms | **40 ms** |
+| 峰值内存 | 0.35 GB | **0.26 GB** |
+| 训练 200 步 loss | 0.472 | **0.379** |
+
+**参数量反而下降**——因为去掉了虚高的 8×/16× 扩张。更忠实反而更轻。
+
+### 新增的检验（防止再漏）
+
+`mechanism_check.py` 增加「FFN 结构检验」：
+
+```
+✓ vision block 的 MLP 是 SwiGLU
+✓ SwiGLU 含 gate/up/down 三个投影（门控机制存在）
+✓ vision SwiGLU 与上游公式一致（max|diff|=0.00e+00）
+✓ VLM FFN 是 SwiGLU
+✓ Expert FFN 是 SwiGLU
+✓ gate_proj 置零后输出改变（门控真实参与计算）
+```
+
+最后一条最关键：**把 gate_proj 置零后输出必须变**，
+证明门控不是摆设。
+
+### 教训
+
+> 「输入输出维度正确」≠「内部结构正确」。
+> 必须逐类对照模块**内部**的参数结构：
+> 有几个投影、什么激活、bias 有无。
 
 ---
 

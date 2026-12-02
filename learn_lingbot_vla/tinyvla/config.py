@@ -66,8 +66,15 @@ class TinyVLAConfig:
     # ---------------- attention 结构（决定双流能否拼接） ----------------
     num_heads: int = 16
     num_kv_heads: int = 2
-    head_dim: int = 128
-    # VLM 与 expert 必须同为 16×128，才能把两路序列拼在一起做联合注意力
+    # 【第五阶段审计 P17】上游约定 head_dim = hidden // num_heads：
+    #   VLM: 2048/16 = 128 -> q_proj 输出 2048 == hidden（**无扩张**）
+    #   Expert: 显式 head_dim=128 -> q_proj 输出 2048（相对 768 有 2.67x 扩张）
+    # 教学版原来写死 head_dim=128，导致 vlm_hidden=256 时 q 输出 2048（8x 扩张），
+    # 与上游"VLM 无扩张"的结构不符。现改为 head_dim = vlm_hidden // num_heads。
+    head_dim: int = 16          # = vlm_hidden(256) // num_heads(16)
+    # Vision 的 head 数与 head_dim 独立（上游 vision: head_dim = dim // num_heads，
+    # 且 qkv = Linear(dim, dim*3)，即 num_heads*head_dim == vision_hidden）
+    vision_num_heads: int = 4
 
     # ---------------- 模型容量（可缩放） ----------------
     vlm_hidden: int = 256
@@ -94,6 +101,15 @@ class TinyVLAConfig:
         return "expert_hidden"
 
     # -------- 派生维度（自动算出，用于 shape 自检） --------
+    @property
+    def vision_head_dim(self) -> int:
+        """【第五阶段审计 P16】上游 vision attention 满足
+            head_dim = dim // num_heads
+            qkv    = Linear(dim, dim*3)     -> num_heads*head_dim == dim
+        因此这里由 vision_hidden 与 vision_num_heads 推出，不能独立设定。
+        """
+        return self.vision_hidden // self.vision_num_heads
+
     @property
     def patches_per_side(self) -> int:
         return self.image_size // self.patch_size

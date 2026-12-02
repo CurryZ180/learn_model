@@ -32,6 +32,7 @@ import sys
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from .config import build_config
 from .model import TinyVLA
@@ -163,10 +164,9 @@ def main() -> int:
 
         # B4 — RoPE 维度必须 = head_dim//2 的 2 倍结构
         inv_len = len(model.vision.rotary_emb.inv_freq)
-        expect = (cfg.head_dim // 2) // 2
+        expect = (cfg.vision_head_dim // 2) // 2
         ok &= chk(inv_len == expect,
-                  f"B4 rotary inv_freq 长度 {inv_len} = (head_dim//2)/2 = {expect}",
-                  "第三阶段此处错为 h//num_heads//2 = 4")
+                  f"B4 rotary inv_freq 长度 {inv_len} = (vision_head_dim//2)/2 = {expect}")
 
         # B5 — 时间步必须影响输出
         s1, _, _ = model.embed_suffix(state, actions, torch.zeros(b))
@@ -194,6 +194,42 @@ def main() -> int:
         ok &= chk(bool(M[:, P + 1:, :].all()),
                   "B8 action token 可见全部 prefix+state+其他 action")
         ok &= chk(not bool(M.all()), "B9 掩码不是全 True（屏蔽真实存在）")
+
+        head("B2. FFN 结构：必须是 SwiGLU，而非两层 GELU MLP")
+        # 【第五阶段审计 P14】上游 Qwen2MLP / Qwen2_5_VLMLP 都是
+        #   down_proj(silu(gate_proj(x)) * up_proj(x))
+        # 教学版曾写成 down(gelu(up(x)))，丢掉门控并换了激活。
+        from .model import SwiGLU
+        sg = model.vision.blocks[0].mlp
+        ok &= chk(isinstance(sg, SwiGLU), "vision block 的 MLP 是 SwiGLU")
+        ok &= chk(hasattr(sg, "gate_proj") and hasattr(sg, "up_proj") and hasattr(sg, "down_proj"),
+                  "SwiGLU 含 gate/up/down 三个投影（门控机制存在）")
+        x_t_ = torch.randn(4, cfg.vision_hidden)
+        ref = sg.down_proj(F.silu(sg.gate_proj(x_t_)) * sg.up_proj(x_t_))
+        d_ffn = (sg(x_t_) - ref).abs().max().item()
+        ok &= chk(d_ffn < 1e-6, f"vision SwiGLU 与上游公式一致（max|diff|={d_ffn:.2e}）")
+
+        vlm_mlp = model.blocks[0].vlm_mlp
+        ok &= chk(isinstance(vlm_mlp, SwiGLU), "VLM FFN 是 SwiGLU")
+        exp_mlp = model.blocks[0].exp_mlp
+        ok &= chk(isinstance(exp_mlp, SwiGLU), "Expert FFN 是 SwiGLU")
+
+        # 门控必须真的起作用：把 gate_proj 置零 -> silu(0)=0 -> 输出变为 0 向量
+        xv = torch.randn(4, cfg.vlm_hidden)
+        with torch.no_grad():
+            o1 = vlm_mlp(xv)
+            w_save = vlm_mlp.gate_proj.weight.clone()
+            b_save = vlm_mlp.gate_proj.bias
+            vlm_mlp.gate_proj.weight.zero_()
+            if b_save is not None:
+                vlm_mlp.gate_proj.bias.zero_()
+            o2 = vlm_mlp(xv)
+            vlm_mlp.gate_proj.weight.copy_(w_save)
+            if b_save is not None:
+                vlm_mlp.gate_proj.bias.copy_(b_save)
+        ok &= chk((o1 - o2).abs().max().item() > 1e-3,
+                  "gate_proj 置零后输出改变（门控真实参与计算）",
+                  f"max|diff|={(o1-o2).abs().max().item():.4f}")
 
         head("C. 双流结构：交互方向必须与掩码语义一致")
 

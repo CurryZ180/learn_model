@@ -44,7 +44,11 @@ UPSTREAM = {
     "num_denoise_steps": (10, "arguments.py: num_steps 默认 10"),
     "num_heads": (16, "qwenvl/qwen_expert 默认 num_attention_heads"),
     "num_kv_heads": (2, "qmvenl/qwen_expert 默认 num_key_value_heads (GQA)"),
-    "head_dim": (128, "qwenvl/qwen_expert 默认 head_dim"),
+    # 【第五阶段审计 P17】head_dim 不能按绝对值对齐：
+    # 上游 head_dim=128 来自 VLM hidden=2048 / num_heads=16。
+    # 教学版 hidden=256，必须保持同一**关系式**：head_dim = hidden // num_heads。
+    # 绝对值的强校验放在下面「双流结构」一节按关系式判定。
+    "head_dim": (16, "= vlm_hidden(256)//num_heads(16)，上游为 2048//16=128（同关系式）"),
 }
 
 
@@ -144,6 +148,17 @@ def main() -> int:
     print("4) 双流结构：两路 num_heads*head_dim 必须相同")
     print("=" * 72)
     inner = cfg.num_heads * cfg.head_dim
+    # 【P17】VLM 侧必须无扩张：num_heads*head_dim == vlm_hidden（同上游 16*128=2048）
+    ok &= check(
+        inner == cfg.vlm_hidden,
+        f"num_heads*head_dim = {inner} == vlm_hidden({cfg.vlm_hidden})",
+        "上游 VLM 的 q_proj 输出等于 hidden（无扩张）")
+    # 【P16】Vision 侧必须满足 num_heads*head_dim == vision_hidden（上游 qkv=Linear(dim,dim*3)）
+    ok &= check(
+        cfg.vision_num_heads * cfg.vision_head_dim == cfg.vision_hidden,
+        f"vision: {cfg.vision_num_heads}*{cfg.vision_head_dim} = "
+        f"{cfg.vision_num_heads*cfg.vision_head_dim} == vision_hidden({cfg.vision_hidden})",
+        "上游 vision qkv = Linear(dim, dim*3)")
     ok &= check(
         cfg.vlm_hidden != cfg.expert_hidden,
         f"vlm_hidden({cfg.vlm_hidden}) != expert_hidden({cfg.expert_hidden})",

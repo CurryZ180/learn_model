@@ -32,6 +32,7 @@ import sys
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from .config import build_config
 from .model import TinyVLA2 as TinyVLA
@@ -163,7 +164,7 @@ def main() -> int:
 
         # B4 — RoPE 维度必须 = head_dim//2 的 2 倍结构
         inv_len = len(model.vision.rotary_emb.inv_freq)
-        expect = (cfg.action_head_dim // 2) // 2
+        expect = (cfg.vision_head_dim // 2) // 2
         ok &= chk(inv_len == expect,
                   f"B4 rotary inv_freq 长度 {inv_len} = (head_dim//2)/2 = {expect}",
                   "第三阶段此处错为 h//num_heads//2 = 4")
@@ -195,6 +196,44 @@ def main() -> int:
         ok &= chk(bool(M[:, P + 1:, :].all()),
                   "B8 action token 可见全部 prefix+state+其他 action")
         ok &= chk(not bool(M.all()), "B9 掩码不是全 True（屏蔽真实存在）")
+
+        head("B2. FFN 结构：必须是 SwiGLU（含 MoE 专家）")
+        # 【第五阶段审计 P14】上游 Qwen2MLP / Qwen2_5_VLMLP /
+        # Qwen2MoeRoutedExpertMLP / Qwen2MoeSharedExpertMLP 全部是
+        #   down_proj(silu(gate_proj(x)) * up_proj(x))
+        from .model import SwiGLU
+        sg = model.vision.blocks[0].mlp
+        ok &= chk(isinstance(sg, SwiGLU), "vision block 的 MLP 是 SwiGLU")
+        ok &= chk(hasattr(sg, "gate_proj") and hasattr(sg, "up_proj") and hasattr(sg, "down_proj"),
+                  "SwiGLU 含 gate/up/down（门控机制存在）")
+        x_t2 = torch.randn(4, cfg.vision_hidden)
+        ref2 = sg.down_proj(F.silu(sg.gate_proj(x_t2)) * sg.up_proj(x_t2))
+        ok &= chk((sg(x_t2) - ref2).abs().max().item() < 1e-6,
+                  "vision SwiGLU 与上游公式一致")
+
+        ok &= chk(isinstance(model.blocks[0].vlm_mlp, SwiGLU), "VLM FFN 是 SwiGLU")
+
+        if cfg.use_moe:
+            ffn = model.blocks[0].exp_ffn
+            ok &= chk(all(isinstance(e, SwiGLU) for e in ffn.experts),
+                      f"MoE 全部 {len(ffn.experts)} 个路由专家是 SwiGLU")
+            ok &= chk(isinstance(ffn.shared_expert, SwiGLU), "MoE 共享专家是 SwiGLU")
+            # 门控真实参与：置零某专家 gate -> 其输出变为 0
+            e0 = ffn.experts[0]
+            xe = torch.randn(4, cfg.expert_hidden)
+            with torch.no_grad():
+                a1 = e0(xe)
+                w = e0.gate_proj.weight.clone()
+                b_gate = e0.gate_proj.bias
+                e0.gate_proj.weight.zero_()
+                if b_gate is not None:
+                    e0.gate_proj.bias.zero_()
+                a2 = e0(xe)
+                e0.gate_proj.weight.copy_(w)
+                if b_gate is not None:
+                    e0.gate_proj.bias.copy_(b_gate)
+            ok &= chk((a1 - a2).abs().max().item() > 1e-3,
+                      "专家 gate_proj 置零后输出改变（门控真实参与）")
 
         head("C. 双流结构：交互方向必须与掩码语义一致")
 

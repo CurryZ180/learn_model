@@ -37,7 +37,7 @@ learn_model/
   其中 `joint_mask` 只点亮真实 14 维（中间带空洞）；去噪 10 步
 - **原理完全一致**：flow matching（`x_t = t·noise + (1-t)·a`，`u_t = noise - a`）、
   VLM + action expert 双流联合注意力、π0 式注意力掩码
-- **模型可缩放**：9.09M 参数，CPU 上约 1.2 秒/步，几分钟就能看到 loss 下降
+- **模型可缩放**：4.0M 参数，CPU 上 40ms/次推理，几分钟就能看到 loss 下降
 - 附带 `verify_dims.py`（维度自检）和 `overfit_check.py`（实现正确性三级判据）
 
 ```bash
@@ -99,11 +99,20 @@ learn_lingbot_vla_v2 (v2) ── 再读：MoE + AdaRMSNorm + woclip + 55 维 + �
 | [AUDIT_蚂蚁灵波VLA教学版.md](AUDIT_蚂蚁灵波VLA教学版.md) | 首次审计，发现 P1/P2/P3 | ③ 架构相似但核心有差异 |
 | [FIXES_修改追踪记录.md](FIXES_修改追踪记录.md) | P4/P5 修复追踪 | — |
 | [AUDIT3_独立复审报告.md](AUDIT3_独立复审报告.md) | 独立复审，发现 **P2 是死代码** | ❌ 不通过 |
-| [AUDIT4_修复后独立复审报告.md](AUDIT4_修复后独立复审报告.md) | 修复后复审（独立重算验证） | ✅ **有条件通过** |
+| [AUDIT4_修复后独立复审报告.md](AUDIT4_修复后独立复审报告.md) | 修复后复审（独立重算验证） | ✅ 有条件通过 |
+| [AUDIT5_第五阶段独立审计与修复报告.md](AUDIT5_第五阶段独立审计与修复报告.md) | **再次独立审计：发现 FFN 全部不是 SwiGLU** | ✅ **有条件通过（96 分）** |
 
-其中第三阶段发现的问题最值得一读：**代码、注释、类名、文档全都齐全，
-`verify_dims` 与 `regression` 全部通过，但 `grep -c 'self.rotary_emb(' = 0`
-—— 它从未运行过一次。**这直接催生了 `mechanism_check.py`（机制级检验）。
+两份最值得读的记录：
+
+- **第三阶段**：**代码、注释、类名、文档全都齐全，`verify_dims` 与 `regression`
+  全部通过，但 `grep -c 'self.rotary_emb(' = 0`** —— RoPE 从未运行过一次。
+  这催生了 `mechanism_check.py`（机制级检验）。
+- **第五阶段**：**全部 FFN 被写成 GELU-MLP，而原版是 SwiGLU**。
+  输入输出维度完全一样，所以形状检查全部通过，前四轮都没发现。
+  这催生了「模块内部参数结构逐类对照」的检查项。
+
+两个教训合起来就是：
+> 「代码存在」≠「被执行」；「维度正确」≠「结构正确」。
 
 详见 [learn_lingbot_vla/README.md](learn_lingbot_vla/README.md) 与
 [learn_lingbot_vla_v2/README.md](learn_lingbot_vla_v2/README.md)。

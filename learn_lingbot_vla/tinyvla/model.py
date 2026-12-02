@@ -52,6 +52,31 @@ class RMSNorm(nn.Module):
         return (x.to(dtype) * self.weight)
 
 
+class SwiGLU(nn.Module):
+    """逐行对应上游 `Qwen2MLP` / `Qwen2_5_VLMLP` / MoE 专家 MLP 的 FFN 结构：
+
+        down_proj( act_fn(gate_proj(x)) * up_proj(x) )
+
+    其中 act_fn = SiLU（即 swish），config.hidden_act = "silu"。
+    这是 LLaMA 系（含 Qwen2 / Qwen2.5-VL）的标准 FFN，**不是**两层 GELU MLP。
+
+    【第五阶段审计 P14】教学版此前把所有 FFN 写成
+        down(gelu(up(x)))
+    即丢掉了**门控机制**（gate_proj）且把激活从 SiLU 换成了 GELU。
+    这影响 Vision 每个 block、VLM 每层、Expert 每层 —— 属于系统性架构偏差，
+    不是"规模缩小"，必须修正。
+    """
+
+    def __init__(self, hidden: int, intermediate: int, bias: bool = False):
+        super().__init__()
+        self.gate_proj = nn.Linear(hidden, intermediate, bias=bias)
+        self.up_proj = nn.Linear(hidden, intermediate, bias=bias)
+        self.down_proj = nn.Linear(intermediate, hidden, bias=bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+
+
 def sample_beta(alpha: float, beta: float, bsize: int, device) -> torch.Tensor:
     """与上游 utils.sample_beta 完全一致（Beta 分布采样，用于时间步）。
 
@@ -151,11 +176,13 @@ class VisionEncoder(nn.Module):
         self.cfg = cfg
         h = cfg.vision_hidden
         # 对应上游 Conv3d(kernel_size=[temporal_patch_size, patch, patch])
+        # 【第五阶段审计 P15】上游 Qwen2_5_VisionPatchEmbed 的 Conv3d 是 bias=False
         self.patch_embed = nn.Conv3d(
             cfg.vision_in_channels,
             h,
             kernel_size=(cfg.temporal_patch_size, cfg.patch_size, cfg.patch_size),
             stride=(cfg.temporal_patch_size, cfg.patch_size, cfg.patch_size),
+            bias=False,
         )
         # 【复审修正 P2-b / P10】
         # 1) 删除 pos_embed：上游 Qwen2_5_VisionTransformerPretrainedModel.__init__
@@ -165,9 +192,13 @@ class VisionEncoder(nn.Module):
         # 2) rotary_emb 维度修正：上游 `Qwen2_5_VisionRotaryEmbedding(head_dim // 2)`
         #    （qwenvl_in_vla.py:344），head_dim//2 = 64。此前误用
         #    h//num_heads//2 = 4，即使调用也会因维度不匹配而崩溃。
-        self.rotary_emb = VisionRotaryEmbedding(cfg.head_dim // 2)
+        self.rotary_emb = VisionRotaryEmbedding(cfg.vision_head_dim // 2)
 
-        self.blocks = nn.ModuleList([_VisionBlock(h, cfg.num_heads, cfg.head_dim) for _ in range(cfg.vision_layers)])
+        # 【第五阶段审计 P16】vision 用独立的 head 数与 head_dim
+        self.blocks = nn.ModuleList([
+            _VisionBlock(h, cfg.vision_num_heads, cfg.vision_head_dim)
+            for _ in range(cfg.vision_layers)
+        ])
         self.norm = RMSNorm(h, cfg.rms_norm_eps)
 
         # spatial merge: 4 个相邻 patch 拼接后降维（对应上游 Qwen2_5_VLPatchMerger）
@@ -233,7 +264,7 @@ class VisionEncoder(nn.Module):
         rope = rope.flatten(1)                                      # (N, head_dim)
 
         emb = torch.cat((rope, rope), dim=-1)                       # (N, 2*head_dim) → 取前 head_dim
-        emb = emb[..., : cfg.head_dim]
+        emb = emb[..., : cfg.vision_head_dim]
         return emb.cos().unsqueeze(0).unsqueeze(2), emb.sin().unsqueeze(0).unsqueeze(2)
 
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
@@ -310,8 +341,9 @@ class _VisionBlock(nn.Module):
         self.qkv = nn.Linear(hidden, inner * 3, bias=True)
         self.o = nn.Linear(inner, hidden, bias=True)
         self.n2 = RMSNorm(hidden)
-        self.up = nn.Linear(hidden, hidden * 4)
-        self.down = nn.Linear(hidden * 4, hidden)
+        # 【第五阶段审计 P14】上游 Qwen2_5_VLMLP 是 SwiGLU（gate/up/down + silu），
+        # 不是两层 GELU MLP。intermediate 仍按 hidden*4 做规模缩放（A 类）。
+        self.mlp = SwiGLU(hidden, hidden * 4, bias=False)
         self.num_heads = num_heads
         self.head_dim = head_dim
 
@@ -329,8 +361,7 @@ class _VisionBlock(nn.Module):
         att = F.scaled_dot_product_attention(q, k, v)
         att = att.transpose(1, 2).reshape(b, l, -1)
         x = x + self.o(att)
-        h = self.down(F.gelu(self.up(self.n2(x))))
-        return x + h
+        return x + self.mlp(self.n2(x))
 
 
 def rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -388,8 +419,8 @@ class JointBlock(nn.Module):
         self.vlm_v = nn.Linear(cfg.vlm_hidden, cfg.num_kv_heads * cfg.head_dim, bias=True)
         self.vlm_o = nn.Linear(inner, cfg.vlm_hidden, bias=False)
         self.vlm_n2 = RMSNorm(cfg.vlm_hidden, cfg.rms_norm_eps)
-        self.vlm_up = nn.Linear(cfg.vlm_hidden, cfg.vlm_ffn)
-        self.vlm_down = nn.Linear(cfg.vlm_ffn, cfg.vlm_hidden)
+        # 【第五阶段审计 P14】上游 Qwen2MLP 是 SwiGLU，非两层 GELU MLP
+        self.vlm_mlp = SwiGLU(cfg.vlm_hidden, cfg.vlm_ffn, bias=False)
 
         # ---- Expert 流（宽度可以不同，但 num_heads*head_dim 必须相同）----
         self.exp_n1 = RMSNorm(cfg.expert_hidden, cfg.rms_norm_eps)
@@ -398,8 +429,8 @@ class JointBlock(nn.Module):
         self.exp_v = nn.Linear(cfg.expert_hidden, cfg.num_kv_heads * cfg.head_dim, bias=True)
         self.exp_o = nn.Linear(inner, cfg.expert_hidden, bias=False)
         self.exp_n2 = RMSNorm(cfg.expert_hidden, cfg.rms_norm_eps)
-        self.exp_up = nn.Linear(cfg.expert_hidden, cfg.expert_ffn)
-        self.exp_down = nn.Linear(cfg.expert_ffn, cfg.expert_hidden)
+        # 【第五阶段审计 P14】同上，Expert FFN 也是 SwiGLU
+        self.exp_mlp = SwiGLU(cfg.expert_hidden, cfg.expert_ffn, bias=False)
 
     def forward(self, vlm_x, exp_x, att_mask, position_ids, past_kv=None, use_cache=False,
                 fill_kv_cache=False):
@@ -480,11 +511,11 @@ class JointBlock(nn.Module):
         #    use_cache 且 fill_kv_cache=False 时只有 suffix 参与，att 全部属于 expert
         if vlm_x is not None:
             vlm_x = vlm_x + self.vlm_o(att[:, :lv])
-            vlm_x = vlm_x + self.vlm_down(F.gelu(self.vlm_up(self.vlm_n2(vlm_x))))
+            vlm_x = vlm_x + self.vlm_mlp(self.vlm_n2(vlm_x))
         if exp_x is not None:
             exp_part = att[:, lv:] if vlm_x is not None else att
             exp_x = exp_x + self.exp_o(exp_part)
-            exp_x = exp_x + self.exp_down(F.gelu(self.exp_up(self.exp_n2(exp_x))))
+            exp_x = exp_x + self.exp_mlp(self.exp_n2(exp_x))
         return vlm_x, exp_x, past_kv
 
 
