@@ -424,6 +424,37 @@ python -m tinyvla2.regression
 
 判据已按这两条语义正确建模，而不是简单要求「所有参数都有梯度」。
 
+## 6.75 第三/四阶段复审修复：Vision 位置编码（与 v1 同步）
+
+v2 此前**完全缺失** Vision 的 2D-RoPE（不仅没接入，连实现都没有），
+另有原版不存在的 `pos_embed`。已与 v1 同步修复：
+
+| 修复 | 内容 |
+|---|---|
+| **P2-b** | 补 `VisionRotaryEmbedding` + `_build_vision_rope`，真正传入每个 block |
+| **P10** | 删除 `pos_embed`（上游 Qwen3-VL vision tower 同样没有） |
+| **P9** | `to_patch_sequence` 改为真实 image processor 的 2×2 分组顺序 |
+| **P9 配套** | merge 改为直接取连续 4 个 token（同上游 `reshape(-1,4,-1)`） |
+| **P13** | 直接调用 `rotary_emb` 模块，避免其 `forward` 成为死代码 |
+
+**验证（独立重算）**：
+- RoPE 桩替换 → 前向崩溃（证明真执行）
+- `inv_freq` 长度 32 = `(action_head_dim//2)//2`
+- patch 顺序 `[0,1,16,17,2,3,18,19]` 与真实 processor 一致
+- patch 顺序 / merge 分组 / RoPE 坐标三者自洽
+- 端到端 loss `(2,50,55)`
+
+新增 `mechanism_check.py`（机制级检验，与 v1 同结构）：
+```bash
+python -m tinyvla2.mechanism_check
+```
+
+> 注：v2 的死代码扫描会报 `exp_ffn.gate` 未调用 —— 这是**上游故意的**
+> （`qwen2_action_expert.py:285` 用 `F.linear(hidden.float(), gate.weight.float())`
+> 强制 fp32 路由），不是缺陷。
+
+---
+
 ## 6.8 仍未解决的（明确标注）
 
 | 项 | 状态 | 原因 |

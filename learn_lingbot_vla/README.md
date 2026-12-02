@@ -586,6 +586,112 @@ layer2:  5/13 个 VLM 参数有梯度   ← 仅末层输出侧缺失
 
 ---
 
+## 8.9 第三/四阶段复审修复：Vision 位置编码（P2-b / P9 / P10 / P13）
+
+> 这一段记录了一次**真实的翻车与纠正**，比任何成功案例都更值得读。
+
+### 发生了什么
+
+第二阶段我曾宣称「P2 已修复：补上了 2D-RoPE」。
+第三阶段用桩替换法独立复审，发现**它是死代码，从未执行过一次**：
+
+```bash
+$ grep -c 'self.rotary_emb(' tinyvla/model.py
+0        # ← 调用次数为 0
+```
+
+`VisionEncoder.forward` 里只有 `for blk in self.blocks: x = blk(x)`，
+**从未计算 cos/sin，也从未传给 block**。而当时 `verify_dims` 与
+`regression` 全部通过 —— 因为形状完全正确。
+
+铁证：
+```python
+class Boom(nn.Module):
+    def forward(self, *a, **k): raise RuntimeError("ROPE_CALLED")
+
+m.vision.rotary_emb = Boom()
+m.vision(x)      # ← 仍然成功返回
+```
+如果 RoPE 参与计算，这里必然抛异常。它没抛。
+
+### 三处修复
+
+**（1）P2-b：RoPE 真正接入 + 维度修正**
+
+```python
+# 修复前（死代码）
+for blk in self.blocks:
+    x = blk(x)
+
+# 修复后
+cos, sin = self._build_vision_rope(side, side, num_patch)
+for blk in self.blocks:
+    x = blk(x, cos=cos, sin=sin)
+```
+
+维度也错了：`VisionRotaryEmbedding(h // num_heads // 2)` = 4，
+上游是 `head_dim // 2` = 64。即使接上也会崩溃。
+
+**（2）P10：删除原版没有的 `pos_embed`**
+
+上游 `Qwen2_5_VisionTransformerPretrainedModel.__init__` 完全没有这个参数，
+位置信息 **100% 来自 2D-RoPE**。多出来的 `pos_embed` 既非原版机制，
+又掩盖了 RoPE 缺失（有无 RoPE 前向都能跑）。
+
+**（3）P9：patch 顺序对齐真实 image processor**
+
+权威依据 `transformers` 库 `Qwen2VLImageProcessor._preprocess`（第 114-125 行）：
+```python
+patches = patches.reshape(grid_t, temporal, channel,
+                          grid_h//merge, merge, patch,
+                          grid_w//merge, merge, patch)
+patches = patches.transpose(0, 3, 6, 4, 7, 2, 1, 5, 8)
+```
+实测输出为 **2×2 分组** `[0,1,16,17,2,3,18,19,...]`，而教学版原来是行优先。
+内部虽自洽，但**无法对接真实 processor**。
+
+配套地，merge 也要改回上游写法（直接取连续 4 个），否则会二次错位。
+
+**（4）P13：`rotary_emb.forward` 也是死代码（本轮新发现）**
+
+`_build_vision_rope` 直接读 `inv_freq`，另用 `rotary_emb_forward()` 复制计算，
+导致 `VisionRotaryEmbedding.forward` 从未执行。已改为直接调用模块（同上游）。
+
+### 修复后的验证（全部为独立重算，未用自带脚本）
+
+| 检查 | 结果 |
+|---|---|
+| RoPE 是否被执行（桩替换） | ✅ 前向崩溃 |
+| `inv_freq` 长度 | ✅ 32 = `(head_dim//2)//2` |
+| 与上游公式逐位对齐 | ✅ `cos/sin max\|diff\| = 0.00e+00` |
+| patch 顺序 vs 真实 processor | ✅ `[0,1,16,17,2,3,18,19]` 完全一致 |
+| merge 组是否为 2×2 空间相邻 | ✅ 全部 64 组 |
+| **patch 顺序 / merge 分组 / RoPE 坐标三者自洽** | ✅ 完全对应 |
+| 全模块死代码扫描 | ✅ 0 个含参模块未调用 |
+| 端到端 | ✅ loss `(2,50,32)` |
+
+### 为什么会有这次翻车
+
+**根本原因：回归测试只做形状级检查，不做机制级检查。**
+
+形状级检查能发现「维度写错」，但发现不了「代码存在却从未执行」。
+为此新增了 `mechanism_check.py`：
+
+```bash
+python -m tinyvla.mechanism_check
+```
+
+它用三层手段：
+1. **桩替换**：8 个关键模块换成抛异常桩，前向必须崩溃
+2. **因果敏感性**：扰动输入语义（打乱 patch、改 time、改 state），输出必须变化
+3. **双向交互方向**：验证掩码语义（改 VLM→expert 必变；改 expert→VLM 必须不变）
+
+**教训**：
+> 「代码存在」≠「代码被执行」。
+> 「Shape 对得上」≠「机制正确」。
+
+---
+
 ## 9. 学习建议
 
 按这个顺序做，每一步都有明确的"看到什么算懂了"：

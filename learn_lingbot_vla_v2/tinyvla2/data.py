@@ -154,11 +154,42 @@ def resize_with_pad(img: torch.Tensor, height: int, width: int, pad_value: float
 
 def to_patch_sequence(img: torch.Tensor, cfg: TinyVLA2Config) -> torch.Tensor:
     """(3,224,224) → (256, 1176)，与 Qwen3-VL 的 image processor 输出一致。"""
-    p, side = cfg.patch_size, cfg.patches_per_side
-    patches = img.view(cfg.vision_in_channels, side, p, side, p)
-    patches = patches.permute(1, 3, 0, 2, 4).reshape(side * side, cfg.vision_in_channels, p, p)
+    # 【复审修正 P9】与 v1 同步：改为真实 Qwen image_processor 的 2×2 分组顺序。
+    # 依据 transformers Qwen2VLImageProcessor._preprocess:114-125 的
+    # transpose(0,3,6,4,7,2,1,5,8)，输出为 [0,1,16,17,2,3,18,19,...]。
+    p = cfg.patch_size
+    side = cfg.patches_per_side
+    m = cfg.spatial_merge
+
+    # 【复审修正 P9】patch 顺序必须与真实 Qwen2VLImageProcessor 一致。
+    # 权威依据：transformers 库 `Qwen2VLImageProcessor._preprocess`（第 114-125 行）
+    #     patches = patches.reshape(grid_t, temporal, channel,
+    #                               grid_h//merge, merge, patch,
+    #                               grid_w//merge, merge, patch)
+    #     patches = patches.transpose(0, 3, 6, 4, 7, 2, 1, 5, 8)
+    #     flatten_patches = patches.reshape(N, C*temporal*patch*patch)
+    # 实测该变换输出顺序为 **2×2 分组连续**：
+    #     [0, 1, 16, 17, 2, 3, 18, 19, ...]   即 (0,0)(0,1)(1,0)(1,1) 为一组
+    # 原教学版输出为行优先 [0,1,2,3,...]，内部虽自洽，但**无法与真实
+    # image_processor 对接**，换成真实数据会静默出错。
+    #
+    # 等价实现（已用 4x4 小规模逐元素验证，与上游 transpose 输出同序）：
+    #   img.view(C, gh, m, p, gw, m, p) -> permute(1,4,2,5,0,3,6)
+    #   -> (gh, gw, m, m, C, p, p)   展平即 2×2 分组顺序
+    #
+    # ⚠️ 这里的轴顺序极易写错（我自己就错了两版）：
+    #   - 必须把 p 也拆出来（view 成 7 维），否则 p 与 m 混在一起
+    #   - permute 后展平顺序是 gh -> gw -> dr -> dc，对应上游的
+    #     "按 merge 后网格遍历，组内按 2×2 展开"
+    patches = img.view(cfg.vision_in_channels, side // m, m, p, side // m, m, p)
+    patches = patches.permute(1, 4, 2, 5, 0, 3, 6).contiguous()
+    # (gh, gw, m, m, C, p, p) -> (N, C, p, p)
+    patches = patches.reshape(side * side, cfg.vision_in_channels, p, p)
+    # temporal 维复制：Conv3d 的 kernel 第二维是 temporal_patch_size
     patches = patches.unsqueeze(1).expand(-1, cfg.temporal_patch_size, -1, -1, -1)
-    return patches.permute(0, 2, 1, 3, 4).reshape(side * side, cfg.patch_flat_dim)
+    # 展平成 (256, C*temporal*p*p) = (256, 1176)，与 Conv3d 输入顺序一致
+    patches = patches.permute(0, 2, 1, 3, 4).reshape(side * side, cfg.patch_flat_dim)
+    return patches
 
 
 def prepare_images(images: list, cfg: TinyVLA2Config):

@@ -82,9 +82,28 @@ learn_lingbot_vla_v2 (v2) ── 再读：MoE + AdaRMSNorm + woclip + 55 维 + �
 | 工具 | 作用 |
 |---|---|
 | `python -m tinyvla.verify_dims` | v1 维度契约校验（逐项对照上游源码） |
+| `python -m tinyvla.regression` | v1 全量回归（10 项） |
+| `python -m tinyvla.mechanism_check` | **v1 机制级检验**（桩替换 + 因果敏感性） |
 | `python -m tinyvla.overfit_check` | v1 实现正确性三级判据 |
 | `python -m tinyvla2.verify_dims --show-diff` | v2 维度校验 **+ v1↔v2 差异表** |
+| `python -m tinyvla2.regression` | v2 全量回归（10 项） |
+| `python -m tinyvla2.mechanism_check` | **v2 机制级检验** |
 | `python -m tinyvla2.moe_check` | v2 MoE 专项检查（路由/均衡/fp32/梯度） |
+
+### 审计记录
+
+这套教学版经过了四轮独立复审，过程记录在：
+
+| 文档 | 内容 | 结论 |
+|---|---|---|
+| [AUDIT_蚂蚁灵波VLA教学版.md](AUDIT_蚂蚁灵波VLA教学版.md) | 首次审计，发现 P1/P2/P3 | ③ 架构相似但核心有差异 |
+| [FIXES_修改追踪记录.md](FIXES_修改追踪记录.md) | P4/P5 修复追踪 | — |
+| [AUDIT3_独立复审报告.md](AUDIT3_独立复审报告.md) | 独立复审，发现 **P2 是死代码** | ❌ 不通过 |
+| [AUDIT4_修复后独立复审报告.md](AUDIT4_修复后独立复审报告.md) | 修复后复审（独立重算验证） | ✅ **有条件通过** |
+
+其中第三阶段发现的问题最值得一读：**代码、注释、类名、文档全都齐全，
+`verify_dims` 与 `regression` 全部通过，但 `grep -c 'self.rotary_emb(' = 0`
+—— 它从未运行过一次。**这直接催生了 `mechanism_check.py`（机制级检验）。
 
 详见 [learn_lingbot_vla/README.md](learn_lingbot_vla/README.md) 与
 [learn_lingbot_vla_v2/README.md](learn_lingbot_vla_v2/README.md)。

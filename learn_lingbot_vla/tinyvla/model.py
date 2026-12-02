@@ -157,14 +157,15 @@ class VisionEncoder(nn.Module):
             kernel_size=(cfg.temporal_patch_size, cfg.patch_size, cfg.patch_size),
             stride=(cfg.temporal_patch_size, cfg.patch_size, cfg.patch_size),
         )
-        # 【审计修正 P2】原版 Vision Transformer 用 **2D 旋转位置编码**
-        # （qwenvl_in_vla.py: Qwen2_5_VisionRotaryEmbedding + rot_pos_emb(grid_thw)），
-        # 对 patch 的 h / w 两个方向分别编码，而不是用可学习的绝对位置表。
-        # 这里补上 2D-RoPE，使 ViT 的位置建模与原版一致。
-        # （窗口注意力/global-local 混合仍为简化项，已在文档标注。）
-        self.pos_embed = nn.Parameter(torch.zeros(1, cfg.num_patches, h))
-        nn.init.trunc_normal_(self.pos_embed, std=0.02)
-        self.rotary_emb = VisionRotaryEmbedding(h // cfg.num_heads // 2)
+        # 【复审修正 P2-b / P10】
+        # 1) 删除 pos_embed：上游 Qwen2_5_VisionTransformerPretrainedModel.__init__
+        #    （qwenvl_in_vla.py:330-356）**完全没有可学习位置编码参数**，
+        #    Vision 的位置信息 100% 来自 2D-RoPE。教学版此前多了一个 pos_embed，
+        #    既是原版没有的机制，又掩盖了 RoPE 未生效的事实。
+        # 2) rotary_emb 维度修正：上游 `Qwen2_5_VisionRotaryEmbedding(head_dim // 2)`
+        #    （qwenvl_in_vla.py:344），head_dim//2 = 64。此前误用
+        #    h//num_heads//2 = 4，即使调用也会因维度不匹配而崩溃。
+        self.rotary_emb = VisionRotaryEmbedding(cfg.head_dim // 2)
 
         self.blocks = nn.ModuleList([_VisionBlock(h, cfg.num_heads, cfg.head_dim) for _ in range(cfg.vision_layers)])
         self.norm = RMSNorm(h, cfg.rms_norm_eps)
@@ -188,6 +189,53 @@ class VisionEncoder(nn.Module):
         # 只保留除法会导致视觉特征被压低 1/sqrt(vlm_hidden)，改变跨模态融合尺度，
         # 属于原理性偏差，故删除。
 
+    def _build_vision_rope(self, h: int, w: int, n_tok: int):
+        """构造 Vision 的 2D-RoPE 的 cos/sin，复刻上游 rot_pos_emb + cat 展开。
+
+        上游 qwenvl_in_vla.py:357-382 `rot_pos_emb(grid_thw)`：
+            hpos_ids / wpos_ids 分别按 2×2 merge 顺序展开 -> pos_ids (N, 2)
+            rotary_pos_emb_full = self.rotary_pos_emb(max_grid_size)   # (max, head_dim/2)
+            rotary_pos_emb = rotary_pos_emb_full[pos_ids].flatten(1)   # (N, head_dim)
+        然后 forward 里：
+            emb = torch.cat((rotary_pos_emb, rotary_pos_emb), dim=-1)  # (N, head_dim)
+            position_embeddings = (emb.cos(), emb.sin())
+
+        注意 head_dim//2 维 -> 取 [h_pos, w_pos] 后 flatten -> head_dim//2 * 2 = head_dim。
+        再 cat 一次自身 -> head_dim * 2 = 2*head_dim？不：上游 rotary_pos_emb 宽度是
+        head_dim（因为 pos_ids 有两个分量，各 head_dim/2），cat 后是 2*head_dim，
+        而 apply_rotary_pos_emb_vision 里 cos.unsqueeze(-2) 后与 q (...,head_dim) 相乘，
+        因此实际生效的是前 head_dim 维。这里按「宽度 = head_dim」构造，与
+        apply_rotary_pos_emb_vision 的乘法形状严格一致。
+        """
+        cfg = self.cfg
+        m = cfg.spatial_merge
+
+        # 上游 rot_pos_emb：按 (gh//m, m, gw//m, m) 布局展开 h/w 坐标
+        hp = torch.arange(h, device=self.rotary_emb.inv_freq.device, dtype=torch.float32)
+        hp = hp.reshape(-1, 1).expand(h, w)
+        hp = hp.reshape(h // m, m, w // m, m).permute(0, 2, 1, 3).flatten()
+
+        wp = torch.arange(w, device=self.rotary_emb.inv_freq.device, dtype=torch.float32)
+        wp = wp.reshape(1, -1).expand(h, w)
+        wp = wp.reshape(h // m, m, w // m, m).permute(0, 2, 1, 3).flatten()
+
+        pos_ids = torch.stack([hp.long(), wp.long()], dim=-1)      # (N, 2)
+
+        # rotary_pos_emb_full: (max_grid, head_dim/2)
+        max_grid = max(h, w)
+        # 【复审修正】直接调用 rotary_emb 模块（上游写法：
+        #   rotary_pos_emb_full = self.rotary_pos_emb(max_grid_size)）
+        # 之前用 rotary_emb_forward() 复制了一份计算，导致
+        # VisionRotaryEmbedding.forward 成为死代码 —— 虽数学等价，但违反
+        # 「唯一实现」原则，且会被死代码扫描标记。
+        full = self.rotary_emb(max_grid)                            # (max_grid, head_dim/2)
+        rope = full[pos_ids]                                        # (N, 2, head_dim/2)
+        rope = rope.flatten(1)                                      # (N, head_dim)
+
+        emb = torch.cat((rope, rope), dim=-1)                       # (N, 2*head_dim) → 取前 head_dim
+        emb = emb[..., : cfg.head_dim]
+        return emb.cos().unsqueeze(0).unsqueeze(2), emb.sin().unsqueeze(0).unsqueeze(2)
+
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
         """pixel_values: (n_img, 256, 1176) → (n_img, 64, vlm_hidden)"""
         cfg = self.cfg
@@ -199,65 +247,59 @@ class VisionEncoder(nn.Module):
         # 然后 Conv3d(kernel=(2,14,14), stride=(2,14,14)) 每个 patch 独立卷积
         # → (n_img, 256, h)
         x = pixel_values.reshape(-1, cfg.vision_in_channels, cfg.temporal_patch_size, p, p)
-        x = self.patch_embed(x)                              # (n_img*256, h, 1, 1)
+        x = self.patch_embed(x)              # (n_img*256, h, 1, 1, 1) —— Conv3d 5 维输出
+        x = x.flatten(1)                     # (n_img*256, h)
         x = x.reshape(n_img, num_patch, self.cfg.vision_hidden)   # (n_img, 256, h)
 
-        # 加位置编码前必须检验 token 数与位置编码表长度一致
-        assert x.shape[1] == self.pos_embed.shape[1], (
-            f"patch 数不匹配: 输入 {x.shape[1]}, 位置编码 {self.pos_embed.shape[1]}"
-        )
-        x = x + self.pos_embed
+        # ---- 【复审修正 P2-b】2D-RoPE 真正接入 ----
+        # 严格对应上游 qwenvl_in_vla.py:357-382 + 478-480：
+        #     rotary_pos_emb = self.rot_pos_emb(grid_thw)     # (seq, head_dim/2)
+        #     emb = torch.cat((rotary_pos_emb, rotary_pos_emb), dim=-1)
+        #     position_embeddings = (emb.cos(), emb.sin())
+        # 这里用同一个函数算出 (256, head_dim) 的 cos/sin，并传给每一层。
+        cos, sin = self._build_vision_rope(side, side, num_patch)   # (1,N,1,D)
 
         for blk in self.blocks:
-            x = blk(x)
+            x = blk(x, cos=cos, sin=sin)          # ← 真的传进去了
         x = self.norm(x)
 
         # ---- spatial merge: 16x16 → 8x8 ----
-        # 顺序与上游 Qwen2_5_VLPatchMerger 一致：先在**拼接前**对 h 维做 RMSNorm，
-        # 拼接成 4h 维后再过 MLP。若把 norm 放在拼接后，维度会对不上。
+        # 【复审修正 P9 配套】patch 序列现已按上游的 2×2 分组顺序排列，
+        # 所以 merge 必须用上游的写法：直接取**连续 4 个** token 作为一组。
+        #   qwenvl_in_vla.py:472-473
+        #       hidden_states.reshape(seq_len // spatial_merge_unit, spatial_merge_unit, -1)
+        # 上游 PatchMerger 也是先 ln_q 再 view(-1, hidden_size) 拼接后过 MLP。
+        # 原实现用 view(8,2,8,2)+permute 去临时造分组，在行优先序列下才对；
+        # 现在序列已是分组序，必须改成直接 reshape，否则会二次错位。
         m = cfg.spatial_merge
-        x = self.merge_norm(x)                               # 仍是 (n, 256, h)
-        x = x.view(n_img, side // m, m, side // m, m, self.cfg.vision_hidden)
-        x = x.permute(0, 1, 3, 2, 4, 5).contiguous()         # (n, 8, 8, m, m, h)
-        x = x.view(n_img, (side // m) ** 2, m * m * self.cfg.vision_hidden)
+        unit = m * m
+        x = self.merge_norm(x)                               # (n, 256, h) —— 先 norm，同上游 ln_q
+        x = x.view(n_img, (side // m) ** 2, unit * self.cfg.vision_hidden)
         x = self.merge_proj(x)                               # (n_img, 64, vlm_hidden)
         # 与原版一致：不做额外缩放（见上方 P1 说明）
         return x
 
 
 class VisionRotaryEmbedding(nn.Module):
-    """Vision 的 2D 旋转位置编码，对应上游 `Qwen2_5_VisionRotaryEmbedding`。
+    """Vision 的 rotary frequency，逐行对应上游 `Qwen2_5_VisionRotaryEmbedding`
+    （qwenvl_in_vla.py:84-92）。
 
-    上游 `rot_pos_emb(grid_thw)` 的做法：
-      - 对 patch 网格的**行下标 h_idx** 和**列下标 w_idx** 各算一套 1D RoPE
-      - 两者在最后一维 **拼接**（不是相加），得到 (num_patch, head_dim) 的旋转角
-      - 因此一个 patch 的注意力会同时感知「在第几行」和「在第几列」
-    这是 Qwen-VL 系列能理解图像 2D 结构的关键，纯 1D 位置编码做不到。
+        inv_freq = 1.0 / (theta ** (torch.arange(0, dim, 2).float() / dim))
+        forward(seqlen): torch.outer(arange(seqlen), inv_freq)
+
+    注意 `dim` 是 **head_dim // 2**（上游 `Qwen2_5_VisionRotaryEmbedding(head_dim // 2)`），
+    所以 inv_freq 长度 = (head_dim//2) / 2 = head_dim/4。这与主模型 RoPE 的
+    频率构造不同，Vision 侧是「二维坐标各占一半」的设计。
     """
 
-    def __init__(self, dim_half: int, theta: float = 10000.0):
+    def __init__(self, dim: int, theta: float = 10000.0):
         super().__init__()
-        # 每个方向用一半维度
-        self.dim_half = max(2, dim_half)
-        inv_freq = 1.0 / (theta ** (torch.arange(0, self.dim_half, 2).float() / self.dim_half))
+        inv_freq = 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
         self.register_buffer("inv_freq", inv_freq, persistent=False)
 
-    def forward(self, h: int, w: int) -> torch.Tensor:
-        """返回 (h*w, dim_half) 的 2D rotary embedding。
-
-        行编码 (h,1) 与列编码 (1,w) 展平后按 patch 顺序交错拼接，
-        等价于对每个 patch 取 [h 方向的角, w 方向的角]。
-        """
-        rows = torch.arange(h, device=self.inv_freq.device, dtype=torch.float32)
-        cols = torch.arange(w, device=self.inv_freq.device, dtype=torch.float32)
-        # (h, dim_half/2) 与 (w, dim_half/2)
-        row_ang = torch.outer(rows, self.inv_freq)
-        col_ang = torch.outer(cols, self.inv_freq)
-        # 铺成 (h, w, dim_half/2) 后按 patch 顺序拉平
-        row_ang = row_ang[:, None, :].expand(h, w, -1).reshape(h * w, -1)
-        col_ang = col_ang[None, :, :].expand(h, w, -1).reshape(h * w, -1)
-        # 行/列交替交错，与上游 rot_pos_emb 的拼接口径一致
-        return torch.stack([row_ang, col_ang], dim=2).reshape(h * w, -1)
+    def forward(self, seqlen: int) -> torch.Tensor:
+        seq = torch.arange(seqlen, device=self.inv_freq.device, dtype=self.inv_freq.dtype)
+        return torch.outer(seq, self.inv_freq)
 
 
 class _VisionBlock(nn.Module):
@@ -281,8 +323,8 @@ class _VisionBlock(nn.Module):
 
         # 应用 2D-RoPE（审计修正 P2）。cos/sin 形状 (1,N,1,D/2)，广播到 q/k。
         if cos is not None:
-            q = _apply_rope_vision(q, cos, sin)
-            k = _apply_rope_vision(k, cos, sin)
+            # 【复审修正 P2-b】必须调用；上游 qwenvl_in_vla.py:168 就是在这里应用
+            q, k = _apply_rope_vision(q, k, cos, sin)
 
         att = F.scaled_dot_product_attention(q, k, v)
         att = att.transpose(1, 2).reshape(b, l, -1)
@@ -291,14 +333,38 @@ class _VisionBlock(nn.Module):
         return x + h
 
 
-def _apply_rope_vision(t: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    """对 (B,H,L,D) 应用 rotary。cos/sin 为 (1,N,1,D/2)，需重复到 D 维。"""
-    d_half = t.shape[-1] // 2
-    c = cos[..., :d_half].repeat(1, 1, 1, 2)
-    s = sin[..., :d_half].repeat(1, 1, 1, 2)
-    t1, t2 = t.chunk(2, dim=-1)
-    return torch.cat([t1 * c[..., :d_half] - t2 * s[..., :d_half],
-                      t2 * c[..., d_half:] + t1 * s[..., d_half:]], dim=-1)
+def rotate_half(x: torch.Tensor) -> torch.Tensor:
+    """上游 `rotate_half`（transformers 标准实现）：
+        x1 = x[..., :D/2];  x2 = x[..., D/2:]
+        return cat([-x2, x1], dim=-1)
+    """
+    x1 = x[..., : x.shape[-1] // 2]
+    x2 = x[..., x.shape[-1] // 2:]
+    return torch.cat((-x2, x1), dim=-1)
+
+
+def _apply_rope_vision(q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor,
+                       sin: torch.Tensor):
+    """逐行复刻上游 `apply_rotary_pos_emb_vision`（qwenvl_in_vla.py:235-244）：
+
+        cos, sin = cos.unsqueeze(-2), sin.unsqueeze(-2)
+        q_embed = (q * cos) + (rotate_half(q) * sin)
+        k_embed = (k * cos) + (rotate_half(k) * sin)
+
+    这是 **rotate_half 形式**的 RoPE（相邻维配对旋转的等价写法），
+    与主模型 `pi0/utils.apply_rope` 的 `x1*cos - x2*sin` 分块写法不同，
+    两者数学等价但实现形态不同，必须分别对应，不能混用。
+    """
+    # 上游：q 是 (L,H,D)，cos 是 (L,D) -> unsqueeze(-2) 得 (L,1,D)，与 q 广播。
+    # 教学版 q 是 (B,H,L,D)，所以 cos 要转成 (B,1,L,D) 才能沿 L 维广播：
+    # 传入的 cos 是 (1,L,1,D)（(B,L,1,D) 形式），这里 permute 成 (1,1,L,D)。
+    cos = cos.permute(0, 2, 1, 3).float()   # (1,L,1,D) -> (1,1,L,D)
+    sin = sin.permute(0, 2, 1, 3).float()
+    orig_dtype = q.dtype
+    q, k = q.float(), k.float()
+    q_embed = (q * cos) + (rotate_half(q) * sin)
+    k_embed = (k * cos) + (rotate_half(k) * sin)
+    return q_embed.to(orig_dtype), k_embed.to(orig_dtype)
 
 
 # ==========================================================================
