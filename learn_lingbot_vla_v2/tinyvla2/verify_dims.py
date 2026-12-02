@@ -172,6 +172,16 @@ def main() -> int:
     ok &= check(tuple(model.vision.merge_norm.normalized_shape) == (cfg.vision_hidden,),
                 f"P0 merger LayerNorm 维度 = {tuple(model.vision.merge_norm.normalized_shape)}",
                 f"= 单 patch hidden {cfg.vision_hidden}（上游 use_postshuffle_norm=False）")
+    # 【第九阶段修复 P9-1】boundary token 必须用独立保留区，不能与 BOS/字符冲突
+    from .data import SimpleTokenizer as _Tok
+    _t = _Tok(cfg.vocab_size, cfg.tokenizer_max_length)
+    _ids, _ = _t(["pick up the red block and place it into the bin"])
+    _mx = int(_ids[_ids > 0].max().item())
+    ok &= check(cfg.vision_start_id >= cfg.vocab_size - 2 and cfg.vision_end_id == cfg.vocab_size - 1,
+                f"P9-1 boundary token 在词表末尾保留区（{cfg.vision_start_id}/{cfg.vision_end_id}）")
+    ok &= check(_mx < cfg.vision_start_id,
+                f"P9-1 文本 token 最大 id {_mx} < boundary {cfg.vision_start_id}（无冲突）",
+                "若冲突，vision_start 会与 BOS 撞车")
     ok &= check(cfg.vision_boundaries and cfg.prefix_len == 225,
                 f"P0 vision boundary tokens 已启用（prefix={cfg.prefix_len}）",
                 "每相机 49+2=51")

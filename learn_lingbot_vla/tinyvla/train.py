@@ -81,9 +81,17 @@ def evaluate(model: TinyVLA, dataset: SyntheticVLADataset, cfg: TinyVLAConfig, n
             batch["images"], batch["img_masks"], batch["state"],
             batch["lang_tokens"], batch["lang_masks"],
         )   # (b, 50, 32) 归一化空间
-        # 只比较真实维度
-        d = cfg.real_action_dim
-        total_err += (pred[:, :, :d] - batch["actions"][:, :, :d]).abs().mean().item()
+        # 【第八阶段修复】必须用 joint_mask 挑真实维，不能切连续前缀 [0:d]。
+        # robotwin 的真实维是 [0:12] ∪ [14:16]，[12:14] 是 arm padding；
+        # 切 [0:14] 会把 2 个 pad 维算进误差、把 2 个真实 effector 维排除。
+        jm = batch.get("joint_mask")
+        if jm is not None:
+            m_ = jm.unsqueeze(1).expand(-1, pred.size(1), -1).to(pred.dtype)
+            err = ((pred - batch["actions"]).abs() * m_).sum() / m_.sum().clamp(min=1)
+        else:
+            d = cfg.real_action_dim
+            err = (pred[:, :, :d] - batch["actions"][:, :, :d]).abs().mean()
+        total_err += err.item()
         n += 1
     model.train()
     return total_loss / n, total_err / n

@@ -132,8 +132,13 @@ class TinyVLA2Config:
     # 因此上游真实每相机 token = 49 + 2 = 51，prefix = 3*51 + 72 = 225，total = 276。
     # 之前教学版漏算这 6 个 token（219/270），属数据维度偏差。
     vision_boundaries: bool = True
-    vision_start_token_id: int = 1     # 复用 vocab 内的特殊 id（教学版词表是合成的）
-    vision_end_token_id: int = 2
+    # 【第九阶段修复 P9-1】boundary token 必须用**独立保留区**的 id。
+    # 之前写死 1/2，但 SimpleTokenizer 里 BOS=1、普通字符映射到 [2, vocab)，
+    # 导致 vision_start 与 BOS 撞车、vision_end 与某个字符撞车 ——
+    # 同一个 embedding 既当"图像开始标记"又当"文本词"，语义混淆。
+    # 现在保留词表最后 2 个槽位，并让 tokenizer 不再产生这两个 id。
+    vision_start_token_id: int = -2    # 运行时解析为 vocab_size-2
+    vision_end_token_id: int = -1      # 运行时解析为 vocab_size-1
 
     # ---------------- v2 关键变化 5：M-RoPE（多模态 3D RoPE）----------------
     # 【第六阶段审计 P19】上游 v2 用 `apply_mrope`
@@ -221,6 +226,15 @@ class TinyVLA2Config:
     @property
     def tokens_per_camera(self) -> int:
         return self.num_patches // (self.spatial_merge ** 2)
+
+    @property
+    def vision_start_id(self) -> int:
+        """boundary token 的实际 id（词表末尾保留区，避免与 BOS/字符冲突）。"""
+        return self.vocab_size - 2 if self.vision_start_token_id < 0 else self.vision_start_token_id
+
+    @property
+    def vision_end_id(self) -> int:
+        return self.vocab_size - 1 if self.vision_end_token_id < 0 else self.vision_end_token_id
 
     @property
     def tokens_per_camera_total(self) -> int:

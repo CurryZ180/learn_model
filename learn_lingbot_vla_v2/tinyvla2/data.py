@@ -222,7 +222,9 @@ class SimpleTokenizer:
         for i, p in enumerate(prompts):
             text = p if p.startswith("<bos>") else f"<bos>{p}"
             text = text if text.endswith("\n") else f"{text}\n"
-            toks = [self.BOS] + [(hash(c) % (self.vocab_size - 2)) + 2 for c in text[5:]]
+            # 【第九阶段修复 P9-1】最后 2 个 id 保留给 vision_start/end boundary token，
+            # 普通字符映射到 [2, vocab-2)，避免与 boundary 语义冲突。
+            toks = [self.BOS] + [(hash(c) % (self.vocab_size - 4)) + 2 for c in text[5:]]
             toks = toks[: self.max_length]
             ids[i, :len(toks)] = torch.tensor(toks, dtype=torch.long)
             masks[i, :len(toks)] = True

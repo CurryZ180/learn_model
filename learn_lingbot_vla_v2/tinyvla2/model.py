@@ -756,9 +756,9 @@ class TinyVLA2(nn.Module):
         if cfg.vision_boundaries:
             # 【第八阶段修复 P0】每张图前后各插一个 vision_start / vision_end 嵌入，
             # 与上游 modeling_lingbot_vla_v2.py:543-562 的 cat([start, img, end]) 一致。
-            start = self.lang_embed(torch.full((b * n, 1), cfg.vision_start_token_id,
+            start = self.lang_embed(torch.full((b * n, 1), cfg.vision_start_id,
                                                device=images.device, dtype=torch.long))
-            end = self.lang_embed(torch.full((b * n, 1), cfg.vision_end_token_id,
+            end = self.lang_embed(torch.full((b * n, 1), cfg.vision_end_id,
                                              device=images.device, dtype=torch.long))
             img_emb = torch.cat([start, img_emb, end], dim=1)        # (b*n, 51, H)
         img_emb = img_emb.view(b, n * cfg.tokens_per_camera_total, -1)
