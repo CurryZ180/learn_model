@@ -196,7 +196,8 @@ class VisionEncoder(nn.Module):
 
         # 【第五阶段审计 P16】vision 用独立的 head 数与 head_dim
         self.blocks = nn.ModuleList([
-            _VisionBlock(h, cfg.vision_num_heads, cfg.vision_head_dim)
+            _VisionBlock(h, cfg.vision_num_heads, cfg.vision_head_dim,
+                         mlp_intermediate=cfg.vision_mlp_intermediate)
             for _ in range(cfg.vision_layers)
         ])
         self.norm = RMSNorm(h, cfg.rms_norm_eps)
@@ -267,6 +268,26 @@ class VisionEncoder(nn.Module):
         emb = emb[..., : cfg.vision_head_dim]
         return emb.cos().unsqueeze(0).unsqueeze(2), emb.sin().unsqueeze(0).unsqueeze(2)
 
+    def _build_window_mask(self, side: int, n_img: int, device) -> torch.Tensor:
+        """构造 Qwen2.5-VL 的窗口注意力掩码。
+
+        上游用 cu_window_seqlens 把序列按窗口切段，段内全连接、段间不可见。
+        窗口边长 = window_size / patch_size（patch 数），教学版 112/14 = 8。
+        注意 patch 序列是 2×2 分组顺序，必须按**真实 patch 坐标**判定窗口，
+        不能按序列下标（否则窗口会切错）。
+        """
+        cfg = self.cfg
+        m = cfg.spatial_merge
+        w = cfg.vision_window_size // cfg.patch_size      # 每边窗口覆盖的 patch 数（8）
+        # 与 RoPE 相同的坐标映射，保证与序列顺序一致
+        hp = torch.arange(side).reshape(-1, 1).expand(side, side)
+        hp = hp.reshape(side // m, m, side // m, m).permute(0, 2, 1, 3).flatten()
+        wp = torch.arange(side).reshape(1, -1).expand(side, side)
+        wp = wp.reshape(side // m, m, side // m, m).permute(0, 2, 1, 3).flatten()
+        win_id = (hp // w) * (side // w) + (wp // w)                 # (N,)
+        mask = win_id[:, None] == win_id[None, :]                     # (N,N)
+        return mask[None, None].expand(n_img, 1, -1, -1).to(device)
+
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
         """pixel_values: (n_img, 256, 1176) → (n_img, 64, vlm_hidden)"""
         cfg = self.cfg
@@ -290,8 +311,15 @@ class VisionEncoder(nn.Module):
         # 这里用同一个函数算出 (256, head_dim) 的 cos/sin，并传给每一层。
         cos, sin = self._build_vision_rope(side, side, num_patch)   # (1,N,1,D)
 
-        for blk in self.blocks:
-            x = blk(x, cos=cos, sin=sin)          # ← 真的传进去了
+        # 【第七阶段审计 P22】window / full 混合注意力
+        win_mask = None
+        for i, blk in enumerate(self.blocks):
+            if i not in cfg.vision_fullatt_block_indexes:
+                if win_mask is None:
+                    win_mask = self._build_window_mask(side, n_img, pixel_values.device)
+                x = blk(x, cos=cos, sin=sin, attn_mask=win_mask)
+            else:
+                x = blk(x, cos=cos, sin=sin)
         x = self.norm(x)
 
         # ---- spatial merge: 16x16 → 8x8 ----
@@ -334,20 +362,24 @@ class VisionRotaryEmbedding(nn.Module):
 
 
 class _VisionBlock(nn.Module):
-    def __init__(self, hidden: int, num_heads: int, head_dim: int):
+    def __init__(self, hidden: int, num_heads: int, head_dim: int,
+                 mlp_intermediate: int | None = None):
         super().__init__()
+        self.mlp_intermediate = mlp_intermediate if mlp_intermediate is not None else hidden * 4
         inner = num_heads * head_dim
         self.n1 = RMSNorm(hidden)
         self.qkv = nn.Linear(hidden, inner * 3, bias=True)
         self.o = nn.Linear(inner, hidden, bias=True)
         self.n2 = RMSNorm(hidden)
-        # 【第五阶段审计 P14】上游 Qwen2_5_VLMLP 是 SwiGLU（gate/up/down + silu），
-        # 不是两层 GELU MLP。intermediate 仍按 hidden*4 做规模缩放（A 类）。
-        self.mlp = SwiGLU(hidden, hidden * 4, bias=False)
+        # 【第五阶段审计 P14】上游 Qwen2_5_VLMLP 是 SwiGLU（gate/up/down + silu）。
+        # 【第七阶段审计 P21】上游实例化时传 bias=True
+        #   （qwenvl_in_vla.py:262 `self.mlp = Qwen2_5_VLMLP(config, bias=True)`），
+        # 且 intermediate_size=3420 / hidden=1280 = 2.67x（不是 4x）。
+        self.mlp = SwiGLU(hidden, self.mlp_intermediate, bias=True)
         self.num_heads = num_heads
         self.head_dim = head_dim
 
-    def forward(self, x: torch.Tensor, cos=None, sin=None) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, cos=None, sin=None, attn_mask=None) -> torch.Tensor:
         b, l, _ = x.shape
         qkv = self.qkv(self.n1(x)).view(b, l, 3, self.num_heads, self.head_dim)
         q, k, v = qkv.unbind(dim=2)
@@ -358,7 +390,8 @@ class _VisionBlock(nn.Module):
             # 【复审修正 P2-b】必须调用；上游 qwenvl_in_vla.py:168 就是在这里应用
             q, k = _apply_rope_vision(q, k, cos, sin)
 
-        att = F.scaled_dot_product_attention(q, k, v)
+        # 【第七阶段审计 P22】窗口注意力：attn_mask 为 (B,1,L,L) bool，True=可见
+        att = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
         att = att.transpose(1, 2).reshape(b, l, -1)
         x = x + self.o(att)
         return x + self.mlp(self.n2(x))

@@ -75,8 +75,15 @@ class Muon(torch.optim.Optimizer):
                 buf = state["buf"]
                 buf.mul_(mom).add_(g)
                 if g.ndim == 2 and min(g.shape) >= 8:
-                    # 2D 且不太小的矩阵：正交化更新
-                    update = zeropower_via_newtonschulz5(buf) * max(1.0, g.size(0) / g.size(1)) ** 0.5
+                    # 2D 且不太小的矩阵：Newton-Schulz 正交化更新
+                    # 【第七阶段审计 P23】上游默认 adjust_lr_fn="match_rms_adamw"
+                    #   （lingbotvla/optim/muon.py:44-56；dist_muon.py:270 传入）
+                    #   scale = lr * 0.2 * sqrt(max(fan_out, fan_in))
+                    # 教学版此前用的是 "original" 模式 scale = sqrt(fan_out/fan_in)，
+                    # 两者不同，属实现偏差，已按上游改正。
+                    fan_out, fan_in = g.shape[0], g.shape[1]
+                    update = zeropower_via_newtonschulz5(buf) * (
+                        0.2 * max(fan_out, fan_in) ** 0.5)
                 else:
                     update = buf
                 if wd:

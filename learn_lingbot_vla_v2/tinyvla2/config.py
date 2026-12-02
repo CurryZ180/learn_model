@@ -35,7 +35,10 @@ from dataclasses import dataclass
 class TinyVLA2Config:
     # ---------------- 数据维度（与 v2 robotwin 配置一致） ----------------
     image_size: int = 224
-    patch_size: int = 14
+    # 【第七阶段审计 P20】Qwen3-VL-4B 的 vision patch_size 是 16（不是 Qwen2.5 的 14）
+    # 来源: Qwen/Qwen3-VL-4B-Instruct config.json  vision_config.patch_size=16
+    # => 224/16=14 -> 196 patch -> merge 2 -> 49 token/cam -> 147 image token
+    patch_size: int = 16
     temporal_patch_size: int = 2
     vision_in_channels: int = 3
     spatial_merge: int = 2
@@ -55,35 +58,38 @@ class TinyVLA2Config:
     joint_max_dims: tuple = (("arm.position", 14), ("effector.position", 2))
     joint_data_dims: tuple = (("arm.position", 12), ("effector.position", 2))
 
-    # ---------------- attention 头数 ----------------
-    # 【审计修正 P3】原 v2 教学版让 VLM=16 头、expert=32 头，并靠把 VLM 线性投影
-    # 到 32 头空间来"拼上"。经核对上游源码，这是错的：
+    # ---------------- attention 头数（已由真实 config 确认） ----------------
+    # 【第七阶段审计 P20】用 Qwen/Qwen3-VL-4B-Instruct/config.json 与
+    # LingBot-VLA v2 的 expert 默认值核实，先前两轮的假设需要修正：
     #
-    #   modeling_lingbot_vla_v2.py:331-355
-    #       q = models[i].layers[layer_idx](hidden_states, compute_kqv=True)  # (B,L,H,D)
-    #       query_states = torch.cat(query_states, dim=1)   # dim=1 是序列维
-    #   → cat(dim=1) 要求 q 的 dim=2（num_heads）完全相等，否则直接报错：
-    #       "Sizes of tensors must match except in dimension 1.
-    #        Expected size 16 but got size 32"
+    #   Qwen3-VL-4B text_config: hidden_size=2560, num_attention_heads=32,
+    #                            num_key_value_heads=8, head_dim=128
+    #       => q_proj 输出 = 32*128 = 4096 = 1.60 x hidden（**有扩张**）
+    #   LingBot-VLA v2 expert: expert_hidden_size=768, action_num_attention_heads=32,
+    #                          action_num_key_value_heads=8, action_head_dim=128
+    #       => q_proj 输出 = 32*128 = 4096 = 5.33 x hidden
     #
-    # 上游配置里 action_num_attention_heads=32（configuration_lingbot_vla.py:185），
-    # 而 Qwen3-VL-4B 的原生头数在仓库内无法确认（缺 model config 实文件）——证据不足。
-    # 因此上游要么本来两边相等，要么另有对齐机制，两种情况教学版原来的做法都不对。
-    #
-    # 修正方式：强制两边同头数（与 v1 的已验证结构一致），并把 32 头保留为
-    # 「若上游确认 VLM 也是 32 头则可整体切换」的可选项。
-    vlm_num_heads: int = 16
-    vlm_num_kv_heads: int = 2
-    # 【第五阶段审计 P17】上游约定 head_dim = hidden // num_heads（VLM 无扩张）。
-    # 教学版原来写死 128，导致 vlm_hidden=256 时 q 输出 2048（8x 扩张）。
-    vlm_head_dim: int = 16          # = vlm_hidden(256) // vlm_num_heads(16)
-    action_num_attention_heads: int = 16   # 必须 == vlm_num_heads（cat(dim=1) 的硬约束）
-    action_num_key_value_heads: int = 2
-    action_head_dim: int = 16       # 必须 == vlm_head_dim（序列拼接硬约束）
+    # 关键结论：
+    #   1) VLM 与 expert **都是 32 头**（所以上游 cat(dim=1) 天然成立）；
+    #      第五阶段 P3 把 action heads 从 32 改成 16 是**错的**，这里改回 32。
+    #   2) VLM 的 head_dim=128 是**显式配置**，且相对 hidden 有 1.60x 扩张，
+    #      不是「head_dim = hidden/heads」。第五阶段 P17 的「无扩张」假设也**是错的**。
+    #   3) 为在缩小 hidden 的同时保持同一比例，取
+    #      vlm_hidden=640 (=2560/4), head_dim=32 (=640*128/2560)，扩张仍为 1.60x。
+    #      expert_hidden=192 (=768*640/2560)，扩张仍为 5.33x。
+    vlm_num_heads: int = 32
+    vlm_num_kv_heads: int = 8          # 上游 8，GQA 4:1
+    vlm_head_dim: int = 32             # = vlm_hidden(640) * 128/2560，扩张 1.60x
+    action_num_attention_heads: int = 32   # 必须 == vlm_num_heads（cat(dim=1) 硬约束）
+    action_num_key_value_heads: int = 8
+    action_head_dim: int = 32          # 必须 == vlm_head_dim（序列拼接硬约束）
+
+    # Qwen3-VL 的 attention_bias=False（q/k/v/o 均无 bias）；
+    # 而 expert 走 Qwen2，Qwen2Attention 里 q/k/v 硬编码 bias=True。
+    vlm_attn_bias: bool = False
+    expert_attn_bias: bool = True
 
     def __post_init__(self):
-        # 硬约束：两路 q 要在序列维拼接，num_heads 与 head_dim 必须一致。
-        # 这是上游 cat(dim=1) 的隐含前提，写在这里防止再次配错。
         assert self.vlm_num_heads == self.action_num_attention_heads, (
             f"vlm_num_heads({self.vlm_num_heads}) 必须等于 "
             f"action_num_attention_heads({self.action_num_attention_heads})，"
@@ -92,13 +98,19 @@ class TinyVLA2Config:
         assert self.vlm_head_dim == self.action_head_dim, (
             f"vlm_head_dim({self.vlm_head_dim}) 必须等于 action_head_dim({self.action_head_dim})"
         )
+        # M-RoPE 的 section 之和必须等于 head_dim/2（interleaved 实现要求）
+        assert sum(self.mrope_section) == self.vlm_head_dim // 2, (
+            f"mrope_section {self.mrope_section} 之和 {sum(self.mrope_section)} "
+            f"必须等于 vlm_head_dim/2 = {self.vlm_head_dim // 2}"
+        )
 
     # ---------------- v2 关键变化 2：MoE 动作专家 ----------------
     use_moe: bool = True
     token_num_experts: int = 8        # 上游 32，教学版缩小
     token_top_k: int = 4              # 上游 4，保持一致
-    token_moe_intermediate_size: int = 128   # 上游 512
-    token_shared_intermediate_size: int = 176  # 上游 704
+    # 比例对齐上游：512/768 = 0.667 -> 192*0.667 = 128；704/768 = 0.917 -> 176
+    token_moe_intermediate_size: int = 128      # 上游 512
+    token_shared_intermediate_size: int = 176   # 上游 704
     router_activation: str = "sigmoid"
     routed_scaling_factor: float = 4.0
     norm_topk_prob: bool = True
@@ -126,25 +138,49 @@ class TinyVLA2Config:
     #   qwen3_vl 源码确认，本机为 4.51.3 无法读取。这里**保留同一比例**
     #   16:24:24 并按本教学版 head_dim(16)/2=8 缩放到 (2,3,3)。
     #   若日后确认具体值，只需改这一项。
-    mrope_section: tuple = (2, 3, 3)   # 和 = head_dim/2 = 8
+    # 【第七阶段审计 P20】已由真实源码确认（transformers v4.57.3 的
+    # modeling_qwen3_vl.py 与 Qwen3-VL-4B config.json）：
+    #   rope_scaling = {"mrope_interleaved": true, "mrope_section": [24,20,20]}
+    #   rope_theta   = 5000000
+    # 且 Qwen3-VL 用的是 **interleaved** 版本（不是 Qwen2-VL 的 chunked）：
+    #   freqs_t = freqs[0]
+    #   for dim, offset in ((1,2)):
+    #       idx = slice(offset, mrope_section[dim]*3, 3)
+    #       freqs_t[..., idx] = freqs[dim, ..., idx]
+    # 本教学版 head_dim=32 => head_dim/2=16，按 24:20:20 缩放为 (6,5,5)（和=16）。
+    mrope_section: tuple = (6, 5, 5)   # = [24,20,20] * 16/64
+    mrope_interleaved: bool = True
+    rope_theta: float = 5_000_000.0    # 上游 5000000
     use_mrope: bool = True
 
     # ---------------- 模型容量（可缩放） ----------------
-    vlm_hidden: int = 256
+    # 比例严格对齐上游（第七阶段 P20）：
+    #   vlm_hidden      640  = 2560/4
+    #   vlm_ffn        2432  = 640 * 9728/2560   (3.80x)
+    #   expert_hidden   192  = 768 * 640/2560    (相对 vlm 0.30x)
+    #   expert_ffn      688  = 192 * 2752/768    (3.58x)
+    #   vision_hidden   128  = 1024/8
+    #   vision mlp      512  = 128 * 4           (上游 4096/1024 = 4x)
+    vlm_hidden: int = 640
     vlm_layers: int = 2
-    vlm_ffn: int = 512
+    vlm_ffn: int = 2432
     expert_hidden: int = 192
     expert_layers: int = 2
+    expert_ffn: int = 688
     vision_hidden: int = 128
     vision_layers: int = 2
-    # 【第五阶段审计 P16】上游 vision: head_dim = dim // num_heads 且 qkv = Linear(dim, dim*3)
-    vision_num_heads: int = 4
+    # Qwen3-VL vision: hidden 1024, num_heads 16 -> head_dim 64（比例 1/16）
+    # 教学版 128/16 = 8，比例一致；qkv = Linear(dim, dim*3)
+    vision_num_heads: int = 16
+    # 学习式位置嵌入：num_position_embeddings=2304 -> 48x48 网格（双线性插值）
+    num_position_embeddings: int = 2304
     vocab_size: int = 4096
     rms_norm_eps: float = 1e-6
 
     # ---------------- 训练超参 ----------------
     batch_size: int = 4
-    lr: float = 1e-3
+    # 【第七阶段审计 P23】上游 muon lr=1e-4（robotwin.yaml），lr_min=5e-5
+    lr: float = 1e-4
     max_steps: int = 200
     seed: int = 0
     time_alpha: float = 1.5

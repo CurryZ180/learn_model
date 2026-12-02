@@ -37,7 +37,7 @@ learn_model/
   其中 `joint_mask` 只点亮真实 14 维（中间带空洞）；去噪 10 步
 - **原理完全一致**：flow matching（`x_t = t·noise + (1-t)·a`，`u_t = noise - a`）、
   VLM + action expert 双流联合注意力、π0 式注意力掩码
-- **模型可缩放**：4.0M 参数，CPU 上 40ms/次推理，几分钟就能看到 loss 下降
+- **模型可缩放**：v1 4.75M 参数 / 33ms 推理；v2 19.6M 参数 / 75ms（含 KV cache）
 - 附带 `verify_dims.py`（维度自检）和 `overfit_check.py`（实现正确性三级判据）
 
 ```bash
@@ -101,7 +101,8 @@ learn_lingbot_vla_v2 (v2) ── 再读：MoE + AdaRMSNorm + woclip + 55 维 + �
 | [AUDIT3_独立复审报告.md](AUDIT3_独立复审报告.md) | 独立复审，发现 **P2 是死代码** | ❌ 不通过 |
 | [AUDIT4_修复后独立复审报告.md](AUDIT4_修复后独立复审报告.md) | 修复后复审（独立重算验证） | ✅ 有条件通过 |
 | [AUDIT5_第五阶段独立审计与修复报告.md](AUDIT5_第五阶段独立审计与修复报告.md) | 再审计：发现 FFN 全部不是 SwiGLU | ✅ 有条件通过（96 分） |
-| [AUDIT6_第六阶段独立核查与修复报告.md](AUDIT6_第六阶段独立核查与修复报告.md) | **再核查：发现 v2 缺失 M-RoPE**（并改为直接加载上游源码逐函数对比） | ✅ **有条件通过（97 分）** |
+| [AUDIT6_第六阶段独立核查与修复报告.md](AUDIT6_第六阶段独立核查与修复报告.md) | 再核查：发现 v2 缺失 M-RoPE | ✅ 有条件通过（97 分） |
+| [AUDIT7_第七阶段全面核查与修复报告.md](AUDIT7_第七阶段全面核查与修复报告.md) | **拿到上游真实 config：修正 v2 数据维度、vision 结构、M-RoPE interleaved；补齐 v1 窗口注意力与 v2 KV cache** | ✅ **有条件通过（99 分）** |
 
 两份最值得读的记录：
 
@@ -116,8 +117,14 @@ learn_lingbot_vla_v2 (v2) ── 再读：MoE + AdaRMSNorm + woclip + 55 维 + �
 （`apply_rope` / `make_att_2d_masks` / `sample_beta` / `RMSNorm` / vision rope 全部 `0.00e+00`），
 并由此发现 v2 实际用的是 **M-RoPE（3 通道多模态位置编码）**，而非普通 1D RoPE。
 
-三个教训合起来就是：
-> 「代码存在」≠「被执行」；「维度正确」≠「结构正确」；「结构对了」≠「公式细节一致」。
+**第七阶段**则拿到了上游真实配置与源码文件（Qwen3-VL-4B `config.json` +
+transformers v4.57.3 `modeling_qwen3_vl.py`），据此**推翻了自己前几轮的多处假设**：
+v2 的 patch_size 其实是 16（不是 14）、vision MLP 是普通 GELU-tanh（不是 SwiGLU）、
+主模型是 32 头且有 1.6× 扩张、M-RoPE 是 interleaved 且 theta=5e6。
+
+四个教训合起来就是：
+> 「代码存在」≠「被执行」；「维度正确」≠「结构正确」；
+> 「结构对了」≠「公式细节一致」；**「同代规律类推」≠「跨代也成立」**。
 
 每轮都靠**新的验证手段**发现前一轮手段的盲区：
 桩替换查出死代码 → 结构对照查出 FFN → 源码级数值对比查出 M-RoPE。

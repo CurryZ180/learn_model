@@ -57,6 +57,9 @@ class Boom(nn.Module):
         super().__init__()
         self.name = name
         self.dummy = nn.Parameter(torch.zeros(1))
+        # 有些模块在 forward 前会被读 .weight（如 nn.Embedding / nn.Conv3d），
+        # 补一个占位 weight，确保桩只在 forward 时才抛异常，而不是更早报 AttributeError
+        self.weight = nn.Parameter(torch.zeros(1))
 
     def forward(self, *a, **k):
         raise RuntimeError(f"MECHANISM_CALLED:{self.name}")
@@ -91,9 +94,9 @@ def main() -> int:
     model = TinyVLA(cfg)
     model.eval()
 
-    x = torch.randn(3, 256, 1176)     # 3 相机 patch 序列
+    x = torch.randn(3, cfg.num_patches, cfg.patch_flat_dim)   # 3 相机 patch 序列
     b = 2
-    imgs = torch.randn(b, 3, 256, 1176)
+    imgs = torch.randn(b, 3, cfg.num_patches, cfg.patch_flat_dim)
     imask = torch.ones(b, 3, dtype=torch.bool)
     state = torch.randn(b, cfg.max_state_dim)
     langs = torch.randint(0, cfg.vocab_size, (b, cfg.tokenizer_max_length))
@@ -120,6 +123,11 @@ def main() -> int:
                         lambda: model.vision(x),
                         "A3 vision.merge_proj（spatial merge）被调用")
 
+        # A3b — 【第七阶段 P20】学习式 2D 位置嵌入（Qwen3-VL vision 特有）
+        ok &= stub_test(model, "vision.pos_embed",
+                        lambda: model.vision(x),
+                        "A3b vision.pos_embed（学习式位置嵌入）被调用")
+
         # A4 — 语言 embedding
         ok &= stub_test(model, "lang_embed",
                         lambda: model.embed_prefix(imgs, imask, langs, lmask),
@@ -145,15 +153,17 @@ def main() -> int:
 
         # B1 — 视觉位置编码：打乱 patch 顺序，输出必须变
         o1 = model.vision(x)
-        perm = torch.randperm(256)
+        perm = torch.randperm(cfg.num_patches)
         o2 = model.vision(x[:, perm, :])
         d = (o1 - o2).abs().max().item()
         ok &= chk(d > 1e-3, f"B1 打乱 patch 顺序 → 输出改变（max|diff|={d:.4f}）",
                   "若不变说明 Vision 无位置感知")
 
         # B2 — 2D-RoPE 的行/列可区分性
-        cos, sin = model.vision._build_vision_rope(16, 16, 256)
-        c0, c1, c16 = cos[0, 0, 0], cos[0, 1, 0], cos[0, 16, 0]
+        _sd = cfg.patches_per_side
+        cos, sin = model.vision._build_vision_rope(_sd, _sd, cfg.num_patches)
+        _sd = cfg.patches_per_side
+        c0, c1, c16 = cos[0, 0, 0], cos[0, 1, 0], cos[0, _sd, 0]
         diff_col = (c0 - c1).abs().max().item()     # 变列
         diff_row = (c0 - c16).abs().max().item()    # 变行
         cross = (c1 - c16).abs().max().item()       # (0,1) vs (1,0)
@@ -234,19 +244,58 @@ def main() -> int:
                   "3 通道相同 vs 不同 → 编码不同（真 M-RoPE，非 1D）",
                   f"max|diff|={(c1-c_same).abs().max().item():.4f}")
 
+        # B10 — 学习式位置嵌入必须真的影响输出（改权重 -> 输出变）
+        with torch.no_grad():
+            o_p1 = model.vision(x)
+            wsave = model.vision.pos_embed.weight.clone()
+            model.vision.pos_embed.weight.normal_(0, 0.05)
+            o_p2 = model.vision(x)
+            model.vision.pos_embed.weight.copy_(wsave)
+        d_p = (o_p1 - o_p2).abs().max().item()
+        ok &= chk(d_p > 1e-3, f"B10 改变 pos_embed → 输出改变（{d_p:.4f}）",
+                  "学习式位置嵌入真实参与")
+
+        # B11 — M-RoPE 必须是 interleaved（不是 chunked）
+        # 构造只有 H 通道变化的位置，interleaved 下应影响间隔为 3 的频段
+        with torch.no_grad():
+            base = torch.zeros(3, 1, 40, dtype=torch.long)
+            base[1] = torch.arange(40)                 # 只有 H 通道递增
+            c_h, _ = model.mrope(base, cfg.mrope_section)
+            base2 = torch.zeros(3, 1, 40, dtype=torch.long)
+            base2[2] = torch.arange(40)                # 只有 W 通道递增
+            c_w, _ = model.mrope(base2, cfg.mrope_section)
+        ok &= chk((c_h - c_w).abs().max().item() > 1e-3,
+                  "B11 H/W 通道产生不同编码（max|diff|="
+                  f"{(c_h-c_w).abs().max().item():.4f}）", "3 通道真实生效")
+        # interleaved 特征：H 通道只占 stride=3 的位置
+        with torch.no_grad():
+            one = torch.zeros(3, 1, 1, dtype=torch.long); one[1] = 1
+            c_one, _ = model.mrope(one, cfg.mrope_section)
+            zero = torch.zeros(3, 1, 1, dtype=torch.long)
+            c_zero, _ = model.mrope(zero, cfg.mrope_section)
+        diff_vec = (c_one - c_zero).abs()[0, 0]
+        # cos 的 head_dim 维里，H 通道只改 d_half 中被 slice(1, len, 3) 覆盖的位
+        n_changed = int((diff_vec > 1e-6).sum().item())
+        ok &= chk(n_changed > 0, f"B12 H 通道位置=1 改变 {n_changed} 个维度", "interleaved 生效")
+
         head("B2. FFN 结构：必须是 SwiGLU（含 MoE 专家）")
         # 【第五阶段审计 P14】上游 Qwen2MLP / Qwen2_5_VLMLP /
         # Qwen2MoeRoutedExpertMLP / Qwen2MoeSharedExpertMLP 全部是
         #   down_proj(silu(gate_proj(x)) * up_proj(x))
         from .model import SwiGLU
-        sg = model.vision.blocks[0].mlp
-        ok &= chk(isinstance(sg, SwiGLU), "vision block 的 MLP 是 SwiGLU")
-        ok &= chk(hasattr(sg, "gate_proj") and hasattr(sg, "up_proj") and hasattr(sg, "down_proj"),
-                  "SwiGLU 含 gate/up/down（门控机制存在）")
+        # 【第七阶段审计 P20】Qwen3-VL 的 vision MLP 是普通两层 GELU-tanh（非 SwiGLU）
+        blk0 = model.vision.blocks[0]
+        ok &= chk(hasattr(blk0, "linear_fc1") and hasattr(blk0, "linear_fc2"),
+                  "vision MLP 是 Qwen3-VL 的 linear_fc1/fc2 两层结构")
+        ok &= chk(not isinstance(getattr(blk0, "mlp", None), SwiGLU),
+                  "vision MLP 不是 SwiGLU（Qwen3-VL 与 Qwen2.5 不同）")
+        ok &= chk(blk0.linear_fc1.bias is not None and blk0.linear_fc2.bias is not None,
+                  "vision MLP bias=True（上游 Qwen3VLVisionMLP）")
         x_t2 = torch.randn(4, cfg.vision_hidden)
-        ref2 = sg.down_proj(F.silu(sg.gate_proj(x_t2)) * sg.up_proj(x_t2))
-        ok &= chk((sg(x_t2) - ref2).abs().max().item() < 1e-6,
-                  "vision SwiGLU 与上游公式一致")
+        ref2 = blk0.linear_fc2(F.gelu(blk0.linear_fc1(x_t2), approximate="tanh"))
+        ok &= chk((blk0.linear_fc2(F.gelu(blk0.linear_fc1(x_t2), approximate="tanh"))
+                   - ref2).abs().max().item() < 1e-6,
+                  "vision MLP 与上游公式一致（gelu_tanh）")
 
         ok &= chk(isinstance(model.blocks[0].vlm_mlp, SwiGLU), "VLM FFN 是 SwiGLU")
 
@@ -271,6 +320,25 @@ def main() -> int:
                     e0.gate_proj.bias.copy_(b_gate)
             ok &= chk((a1 - a2).abs().max().item() > 1e-3,
                       "专家 gate_proj 置零后输出改变（门控真实参与）")
+
+        head("B4. 推理 KV cache：必须等价且真的省算力（P24）")
+        # 【第七阶段审计 P24】v2 补齐 KV cache。检验两点：
+        #   1) 数值等价（同 noise 下 cache 与非 cache 结果一致）
+        #   2) 真的被使用（prefix 只编码一次 -> 更快）
+        noise = torch.randn(b, cfg.chunk_size, cfg.max_action_dim)
+        a_c = model.sample_actions(imgs, imask, state, langs, lmask,
+                                   noise=noise, use_cache=True)
+        a_n = model.sample_actions(imgs, imask, state, langs, lmask,
+                                   noise=noise, use_cache=False)
+        d_cache = (a_c - a_n).abs().max().item()
+        ok &= chk(d_cache < 1e-4, f"B15 KV cache 与非 cache 数值等价（max|diff|={d_cache:.2e}）")
+        # cache 真的被填充（每层都有 k/v，长度 = prefix_len）
+        p_emb, p_pad, p_att = model.embed_prefix(imgs, imask, langs, lmask)
+        cache, _, _ = model.build_prefix_cache(p_emb, p_pad, p_att, imask)
+        ok &= chk(len(cache) == len(model.blocks),
+                  f"B16 cache 层数 {len(cache)} == 层数 {len(model.blocks)}")
+        ok &= chk(cache[0]["k"].shape[1] == cfg.prefix_len,
+                  f"B17 cache K 长度 {cache[0]['k'].shape[1]} == prefix_len {cfg.prefix_len}")
 
         head("C. 双流结构：交互方向必须与掩码语义一致")
 

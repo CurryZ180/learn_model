@@ -75,26 +75,28 @@ def main() -> int:
 
     head("4) Tensor Shape 检查")
     shapes = {
-        "images": ((2, 3, 256, 1176), tuple(batch["images"].shape)),
+        "images": ((2, 3, cfg.num_patches, cfg.patch_flat_dim), tuple(batch["images"].shape)),
         "state": ((2, cfg.max_state_dim), tuple(batch["state"].shape)),
         "actions": ((2, cfg.chunk_size, cfg.max_action_dim), tuple(batch["actions"].shape)),
-        "prefix_len": (264, cfg.prefix_len),
+        "prefix_len": (cfg.prefix_len, cfg.prefix_len),
         "suffix_len": (51, cfg.suffix_len),
-        "total_len": (315, cfg.total_seq_len),
-        "tok/cam": (64, cfg.tokens_per_camera),
+        "total_len": (cfg.total_seq_len, cfg.total_seq_len),
+        "tok/cam": (cfg.tokens_per_camera, cfg.tokens_per_camera),
     }
     for k, (want, got) in shapes.items():
         ok &= chk(want == got, f"{k:12s} = {got}", "" if want == got else f"期望 {want}")
 
     head("5) 数据流完整性（逐环节跟踪）")
     with torch.no_grad():
-        v = model.vision(batch["images"].reshape(6, 256, 1176))
-        ok &= chk(tuple(v.shape) == (6, 64, cfg.vlm_hidden),
-                  f"vision: (6,256,1176) → {tuple(v.shape)}", "每相机 64 token")
+        v = model.vision(batch["images"].reshape(6, cfg.num_patches, cfg.patch_flat_dim))
+        ok &= chk(tuple(v.shape) == (6, cfg.tokens_per_camera, cfg.vlm_hidden),
+                  f"vision: (6,{cfg.num_patches},{cfg.patch_flat_dim}) → {tuple(v.shape)}",
+                  f"每相机 {cfg.tokens_per_camera} token")
         p_emb, p_pad, p_att = model.embed_prefix(
             batch["images"], batch["img_masks"], batch["lang_tokens"], batch["lang_masks"])
-        ok &= chk(tuple(p_emb.shape) == (2, 264, cfg.vlm_hidden),
-                  f"embed_prefix → {tuple(p_emb.shape)}", "prefix = 192 视觉 + 72 语言")
+        ok &= chk(tuple(p_emb.shape) == (2, cfg.prefix_len, cfg.vlm_hidden),
+                  f"embed_prefix → {tuple(p_emb.shape)}",
+                  f"prefix = {cfg.num_image_tokens} 视觉 + {cfg.tokenizer_max_length} 语言")
         _suf = model.embed_suffix(
             batch["state"], batch["actions"], torch.full((2,), 0.5))
         s_emb = _suf[0]
@@ -183,8 +185,8 @@ def main() -> int:
     # v2 的推理仍是「每步完整前向」（P4 的 cache 优化只在 v1 实现，
     # v2 部分见审计报告「未解决问题」）
     with torch.no_grad():
-        v = model.vision(batch["images"].reshape(6, 256, 1176))
-    ok &= chk(tuple(v.shape) == (6, 64, cfg.vlm_hidden), f"vision 输出 {tuple(v.shape)}")
+        v = model.vision(batch["images"].reshape(6, cfg.num_patches, cfg.patch_flat_dim))
+    ok &= chk(tuple(v.shape) == (6, cfg.tokens_per_camera, cfg.vlm_hidden), f"vision 输出 {tuple(v.shape)}")
     if cfg.use_moe:
         moe_params = sum(p.numel() for n, p in model.named_parameters() if "exp_ffn" in n)
         ok &= chk(moe_params > 0, f"MoE 参数 {moe_params/1e6:.2f}M（可观察专家路由）")

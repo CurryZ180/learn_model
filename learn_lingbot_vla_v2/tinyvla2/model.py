@@ -147,50 +147,63 @@ def create_sinusoidal_pos_embedding(
 
 
 class MRotaryEmbedding(nn.Module):
-    """M-RoPE 的频率表，对应 Qwen-VL 系列的 `Qwen3VLTextRotaryEmbedding`。
+    """Qwen3-VL 的 M-RoPE 频率表，逐行对应 transformers v4.57.3
+    `modeling_qwen3_vl.py::Qwen3VLTextRotaryEmbedding`。
 
-    【第六阶段审计 P19】与 1D RoPE 的区别：
-      - 位置 id 是 **3 通道**（temporal / height / width）：shape (3, B, L)
-      - 每个通道各自算一套 freqs -> (3, B, L, head_dim)
-      - 再按 `mrope_section` 沿 head_dim 切段，第 i 段取第 i%3 个通道
-    这让不同频段分别感知时间/行/列位置，是 Qwen-VL 理解图像 2D 结构的基础。
+    【第七阶段审计 P20】三处与此前实现不同（已由真实源码确认）：
+
+    1) theta = 5_000_000（不是 10000，也不是 Qwen2.5-VL 的 1e6）
+    2) **interleaved** 布局（Qwen3-VL 特有，Qwen2-VL 是 chunked）：
+           freqs_t = freqs[0]                       # 先全取 T
+           for dim, offset in ((1, 1), (2, 2)):     # H, W
+               length = mrope_section[dim] * 3
+               idx = slice(offset, length, 3)
+               freqs_t[..., idx] = freqs[dim, ..., idx]
+       —— 把 TTT...HHH...WWW 重排成 THTWHTW... 以保持频率连续性
+    3) 输出是 **单通道** cos/sin (B,L,head_dim)，不再是 (3,B,L,head_dim)
     """
 
-    def __init__(self, head_dim: int, theta: float = 10000.0):
+    def __init__(self, head_dim: int, theta: float = 5_000_000.0):
         super().__init__()
         self.head_dim = head_dim
         inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
         self.register_buffer("inv_freq", inv_freq, persistent=False)
 
-    def forward(self, position_ids: torch.Tensor):
-        """position_ids: (3, B, L) → cos, sin: (3, B, L, head_dim)"""
+    def apply_interleaved_mrope(self, freqs: torch.Tensor, mrope_section) -> torch.Tensor:
+        freqs_t = freqs[0]
+        for dim, offset in enumerate((1, 2), start=1):
+            length = mrope_section[dim] * 3
+            idx = slice(offset, length, 3)
+            freqs_t[..., idx] = freqs[dim, ..., idx]
+        return freqs_t
+
+    def forward(self, position_ids: torch.Tensor, mrope_section=None):
+        """position_ids: (3, B, L) → cos, sin: (B, L, head_dim)"""
+        if position_ids.ndim == 2:
+            position_ids = position_ids[None, ...].expand(3, position_ids.shape[0], -1)
         c, b, l = position_ids.shape
         assert c == 3, f"M-RoPE 需要 3 个位置通道，得到 {c}"
         inv = self.inv_freq[None, None, :, None].float().expand(3, b, -1, 1)   # (3,B,d/2,1)
         pos = position_ids[:, :, None, :].float()                              # (3,B,1,L)
         freqs = (inv @ pos).transpose(2, 3)                                    # (3,B,L,d/2)
-        emb = torch.cat((freqs, freqs), dim=-1)                                # (3,B,L,d)
+        if mrope_section is not None:
+            freqs = self.apply_interleaved_mrope(freqs, mrope_section)          # (B,L,d/2)
+        emb = torch.cat((freqs, freqs), dim=-1)                                # (B,L,d)
         return emb.cos(), emb.sin()
 
 
 def apply_mrope(q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
-                mrope_section) -> tuple[torch.Tensor, torch.Tensor]:
-    """逐行对应 transformers 的 `apply_multimodal_rotary_pos_emb`。
+                mrope_section=None) -> tuple[torch.Tensor, torch.Tensor]:
+    """逐行对应 transformers 的 `apply_rotary_pos_emb`（unsqueeze_dim=2）。
 
-        mrope_section = list(section) * 2          # [2,3,3] -> [4,6,6]，和为 head_dim
-        cos = cat([chunk[i % 3] for i, chunk in enumerate(cos.split(mrope_section, -1))], -1)
-        q_embed = q * cos + rotate_half(q) * sin
+    注意：Qwen3-VL 的 rotary_emb 已把 3 通道**交织**成单通道 cos/sin，
+    所以这里不再做 chunk 选择，直接按 rotate_half 形式作用。
 
-    q/k 形状：(B, H, L, D)；cos/sin 形状 (3, B, L, D)。
+    q/k 形状：(B, L, H, D)；cos/sin 形状 (B, L, D)。
     """
-    sec = list(mrope_section) * 2
-    assert sum(sec) == cos.shape[-1], f"mrope_section*2 之和 {sum(sec)} 应等于 head_dim {cos.shape[-1]}"
-    cos_cat = torch.cat([chunk[i % 3] for i, chunk in enumerate(cos.split(sec, dim=-1))], dim=-1)
-    sin_cat = torch.cat([chunk[i % 3] for i, chunk in enumerate(sin.split(sec, dim=-1))], dim=-1)
-    # cat 后 cos_cat 形状 (B,L,D)。本模型的 q 是 (B,L,H,D)（序列维在 dim=1），
-    # 因此扩成 (B,L,1,D) 才能在 H 维广播。
-    cos_u = cos_cat.unsqueeze(2).to(q.dtype)
-    sin_u = sin_cat.unsqueeze(2).to(q.dtype)
+    # 上游调用: apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=2)
+    cos_u = cos.unsqueeze(2).to(q.dtype)
+    sin_u = sin.unsqueeze(2).to(q.dtype)
     q_embed = (q * cos_u) + (rotate_half(q) * sin_u)
     k_embed = (k * cos_u) + (rotate_half(k) * sin_u)
     return q_embed, k_embed
@@ -322,90 +335,124 @@ class MoEFFN(nn.Module):
 # 视觉编码器（与 v1 结构相同，Qwen3-VL 的 patch 布局未变）
 # ==========================================================================
 class VisionEncoder(nn.Module):
-    """(n_img, 256, 1176) → (n_img, 64, vlm_hidden)。
+    """(n_img, num_patch, patch_flat_dim) → (n_img, tokens_per_cam, vlm_hidden)。
 
-    维度链与 v1 完全一致：
-        3 * temporal_patch(2) * 14 * 14 = 1176
-        224/14 = 16 → 256 patch → spatial merge 2×2 → 64 token
+    【第七阶段审计 P20】按 Qwen3-VL-4B 真实配置修正（此前几轮沿用了 Qwen2.5-VL 假设）：
+        224 / 16 = 14 patch/边 -> 196 patch -> merge 2x2 -> 49 token/相机
+        patch_flat_dim = 3 * temporal_patch(2) * 16 * 16 = 1536
+
+    与 Qwen2.5-VL 的差异（均有源码依据）：
+        1) patch_size 16（不是 14）
+        2) Vision block 归一化用 LayerNorm（不是 RMSNorm）
+        3) vision MLP 是普通两层 GELU-tanh（不是 SwiGLU）
+        4) patch_embed Conv3d **bias=True**
+        5) merger 用 LayerNorm（不是 RMSNorm），且 merger 前无额外 norm
+        6) **同时**使用「学习式 2D 位置嵌入（双线性插值）」+「2D RoPE」
     """
 
     def __init__(self, cfg: TinyVLA2Config):
         super().__init__()
         self.cfg = cfg
         h = cfg.vision_hidden
-        # 【第五阶段审计 P15】上游 Conv3d 为 bias=False
+        # 上游 Qwen3VLVisionPatchEmbed: nn.Conv3d(..., bias=True)
         self.patch_embed = nn.Conv3d(
             cfg.vision_in_channels, h,
             kernel_size=(cfg.temporal_patch_size, cfg.patch_size, cfg.patch_size),
             stride=(cfg.temporal_patch_size, cfg.patch_size, cfg.patch_size),
-            bias=False,
+            bias=True,
         )
-        # 【复审修正 P2-b / P10】与 v1 同步：
-        # 1) 删除 pos_embed —— 上游 Qwen3-VL vision tower 同样没有可学习位置编码，
-        #    位置信息全部来自 2D-RoPE（Qwen3-VL 沿用了 Qwen2.5-VL 的 rot_pos_emb）。
-        # 2) rotary_emb 维度用 head_dim // 2（上游 Qwen2_5_VisionRotaryEmbedding 口径）。
+        # 学习式位置嵌入：num_position_embeddings=2304 -> 48x48 网格，双线性插值到实际网格
+        self.num_grid_per_side = int(cfg.num_position_embeddings ** 0.5)
+        self.pos_embed = nn.Embedding(cfg.num_position_embeddings, h)
+
+        # 2D RoPE（Qwen3VLVisionRotaryEmbedding，theta=10000）
         self.rotary_emb = VisionRotaryEmbedding(cfg.vision_head_dim // 2)
 
         self.blocks = nn.ModuleList([
             _VisionBlock(h, cfg.vision_num_heads, cfg.vision_head_dim)
             for _ in range(cfg.vision_layers)
         ])
-        self.norm = RMSNorm(h, cfg.rms_norm_eps)
+        # 上游 Qwen3VLVisionPatchMerger：LayerNorm(h*m*m) -> Linear -> GELU -> Linear
         m = cfg.spatial_merge
-        self.merge_norm = RMSNorm(h, cfg.rms_norm_eps)
+        self.merge_norm = nn.LayerNorm(h * m * m, eps=1e-6)
         self.merge_proj = nn.Sequential(
             nn.Linear(h * m * m, h * m * m),
             nn.GELU(),
             nn.Linear(h * m * m, cfg.vlm_hidden),
         )
         # 【审计修正 P1】原版训练路径不做 embedding 缩放，此处同样不缩放。
-        # 详见 learn_lingbot_vla_v2/../AUDIT_蚂蚁灵波VLA教学版.md 的 P1 条目。
 
     def _build_vision_rope(self, h: int, w: int, n_tok: int):
-        """构造 Vision 2D-RoPE 的 cos/sin，复刻上游 rot_pos_emb + cat 展开。
-
-        （与 v1 中同名方法逐行一致，详见 v1 model.py 的说明。）
-        """
+        """2D-RoPE cos/sin（与 Qwen3-VL rot_pos_emb 同构）。"""
         cfg = self.cfg
         m = cfg.spatial_merge
         dev = self.rotary_emb.inv_freq.device
-
         hp = torch.arange(h, device=dev, dtype=torch.float32).reshape(-1, 1).expand(h, w)
         hp = hp.reshape(h // m, m, w // m, m).permute(0, 2, 1, 3).flatten()
         wp = torch.arange(w, device=dev, dtype=torch.float32).reshape(1, -1).expand(h, w)
         wp = wp.reshape(h // m, m, w // m, m).permute(0, 2, 1, 3).flatten()
         pos_ids = torch.stack([hp.long(), wp.long()], dim=-1)
-
-        max_grid = max(h, w)
-        # 【复审修正】直接调用 rotary_emb 模块（上游写法），
-        # 避免 forward 成为死代码（与 v1 同一处修正）
-        full = self.rotary_emb(max_grid)                        # (max_grid, head_dim/2)
-
-        rope = full[pos_ids].flatten(1)                        # (N, head_dim)
-        head_dim = cfg.vision_head_dim
-        emb = torch.cat((rope, rope), dim=-1)[..., :head_dim]
+        full = self.rotary_emb(max(h, w))
+        rope = full[pos_ids].flatten(1)
+        emb = torch.cat((rope, rope), dim=-1)[..., : cfg.vision_head_dim]
         return emb.cos().unsqueeze(0).unsqueeze(2), emb.sin().unsqueeze(0).unsqueeze(2)
+
+    def _fast_pos_embed_interpolate(self, gh: int, gw: int) -> torch.Tensor:
+        """逐行对应 Qwen3VLModel.fast_pos_embed_interpolate（单图 t=1 情形）。
+
+        把 48x48 的学习式位置网格双线性插值到 (gh, gw)，再按 2x2 merge 分组重排，
+        与 patch 序列顺序一致。
+        """
+        m = self.cfg.spatial_merge
+        n = self.num_grid_per_side
+        dev = self.pos_embed.weight.device
+        h_idx = torch.linspace(0, n - 1, gh, device=dev)
+        w_idx = torch.linspace(0, n - 1, gw, device=dev)
+        hf, wf = h_idx.int(), w_idx.int()
+        hc = (hf + 1).clamp(max=n - 1)
+        wc = (wf + 1).clamp(max=n - 1)
+        dh, dw = h_idx - hf, w_idx - wf
+
+        base_h, base_hc = hf * n, hc * n
+        idxs = [
+            (base_h[None].T + wf[None]).flatten(),
+            (base_h[None].T + wc[None]).flatten(),
+            (base_hc[None].T + wf[None]).flatten(),
+            (base_hc[None].T + wc[None]).flatten(),
+        ]
+        wts = [
+            ((1 - dh)[None].T * (1 - dw)[None]).flatten(),
+            ((1 - dh)[None].T * dw[None]).flatten(),
+            (dh[None].T * (1 - dw)[None]).flatten(),
+            (dh[None].T * dw[None]).flatten(),
+        ]
+        emb = None
+        for i in range(4):
+            part = self.pos_embed(idxs[i]) * wts[i][:, None]
+            emb = part if emb is None else emb + part
+        # (gh,gw,h) -> 2x2 分组顺序
+        emb = emb.view(gh // m, m, gw // m, m, -1).permute(0, 2, 1, 3, 4).flatten(0, 3)
+        return emb
 
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
         cfg = self.cfg
         n_img, num_patch, _ = pixel_values.shape
-        side, p, m = cfg.patches_per_side, cfg.patch_size, cfg.spatial_merge
+        side, p = cfg.patches_per_side, cfg.patch_size
 
         x = pixel_values.reshape(-1, cfg.vision_in_channels, cfg.temporal_patch_size, p, p)
-        x = self.patch_embed(x).flatten(1)          # Conv3d 输出 5 维，必须 flatten
+        x = self.patch_embed(x).flatten(1)          # Conv3d 5 维输出，flatten
         x = x.reshape(n_img, num_patch, cfg.vision_hidden)
+        # 学习式 2D 位置嵌入（相加）
+        x = x + self._fast_pos_embed_interpolate(side, side).unsqueeze(0)
 
-        # 【复审修正 P2-b】2D-RoPE 真正接入计算
-        # （v1 此前是死代码，v2 此前完全缺失）
         cos, sin = self._build_vision_rope(side, side, num_patch)
         for blk in self.blocks:
             x = blk(x, cos=cos, sin=sin)
-        x = self.norm(x)
 
-        # 【复审修正 P9 配套】序列已按 2×2 分组，merge 直接取连续 4 个（同上游）
-        unit = m * m
+        # merger：LayerNorm(h*m*m) -> Linear -> GELU -> Linear
+        m = cfg.spatial_merge
+        x = x.view(n_img, (side // m) ** 2, m * m * cfg.vision_hidden)
         x = self.merge_norm(x)
-        x = x.view(n_img, (side // m) ** 2, unit * cfg.vision_hidden)
         return self.merge_proj(x)
 
 
@@ -469,12 +516,21 @@ class _VisionBlock(nn.Module):
     def __init__(self, hidden: int, num_heads: int, head_dim: int):
         super().__init__()
         inner = num_heads * head_dim
-        self.n1 = RMSNorm(hidden)
-        self.qkv = nn.Linear(hidden, inner * 3)
-        self.o = nn.Linear(inner, hidden)
-        self.n2 = RMSNorm(hidden)
-        # 【第五阶段审计 P14】SwiGLU（上游 Qwen2_5_VLMLP）
-        self.mlp = SwiGLU(hidden, hidden * 4, bias=False)
+        # 【第七阶段审计 P20】Qwen3-VL vision block 用 nn.LayerNorm（不是 RMSNorm）
+        #   modeling_qwen3_vl.py:251-258  Qwen3VLVisionBlock
+        self.n1 = nn.LayerNorm(hidden, eps=1e-6)
+        self.qkv = nn.Linear(hidden, inner * 3, bias=True)     # 上游 bias=True
+        self.o = nn.Linear(inner, hidden, bias=True)
+        self.n2 = nn.LayerNorm(hidden, eps=1e-6)
+        # 【第七阶段审计 P20】Qwen3-VL 的 vision MLP 与 Qwen2.5-VL **不同**：
+        #   modeling_qwen3_vl.py:46-57  Qwen3VLVisionMLP
+        #       linear_fc1 = Linear(hidden, intermediate, bias=True)
+        #       linear_fc2 = Linear(intermediate, hidden, bias=True)
+        #       forward: fc2(act_fn(fc1(x)))       # 普通两层 MLP
+        #   hidden_act = "gelu_pytorch_tanh"
+        # 即**不是** SwiGLU。第五阶段 P14 把 SwiGLU 套到 v2 vision 是错的，已改回。
+        self.linear_fc1 = nn.Linear(hidden, hidden * 4, bias=True)
+        self.linear_fc2 = nn.Linear(hidden * 4, hidden, bias=True)
         self.num_heads, self.head_dim = num_heads, head_dim
 
     def forward(self, x, cos=None, sin=None):
@@ -486,8 +542,8 @@ class _VisionBlock(nn.Module):
             q, k = _apply_rope_vision(q, k, cos, sin)
         att = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(b, l, -1)
         x = x + self.o(att)
-        # 【第五阶段审计 P14】SwiGLU（上游 Qwen2_5_VLMLP）
-        return x + self.mlp(self.n2(x))
+        # 普通两层 MLP + gelu_tanh（上游 Qwen3VLVisionMLP）
+        return x + self.linear_fc2(F.gelu(self.linear_fc1(self.n2(x)), approximate="tanh"))
 
 
 # ==========================================================================
@@ -517,10 +573,12 @@ class JointBlockV2(nn.Module):
 
         # ---- VLM 流：16 头 → 投影到 32 头的空间 ----
         self.vlm_n1 = RMSNorm(cfg.vlm_hidden, cfg.rms_norm_eps)
-        self.vlm_q = nn.Linear(cfg.vlm_hidden, inner)
-        self.vlm_k = nn.Linear(cfg.vlm_hidden, cfg.vlm_num_kv_heads * D)
-        self.vlm_v = nn.Linear(cfg.vlm_hidden, cfg.vlm_num_kv_heads * D)
-        self.vlm_o = nn.Linear(inner, cfg.vlm_hidden, bias=False)
+        # 【第七阶段审计 P20】Qwen3-VL-4B 的 attention_bias=False
+        # （config.json text_config.attention_bias=false）=> q/k/v/o 全部无 bias
+        self.vlm_q = nn.Linear(cfg.vlm_hidden, inner, bias=cfg.vlm_attn_bias)
+        self.vlm_k = nn.Linear(cfg.vlm_hidden, cfg.vlm_num_kv_heads * D, bias=cfg.vlm_attn_bias)
+        self.vlm_v = nn.Linear(cfg.vlm_hidden, cfg.vlm_num_kv_heads * D, bias=cfg.vlm_attn_bias)
+        self.vlm_o = nn.Linear(inner, cfg.vlm_hidden, bias=cfg.vlm_attn_bias)
         self.vlm_n2 = RMSNorm(cfg.vlm_hidden, cfg.rms_norm_eps)
         # 【第五阶段审计 P14】SwiGLU（上游 Qwen2MLP）
         self.vlm_mlp = SwiGLU(cfg.vlm_hidden, cfg.vlm_ffn, bias=False)
@@ -533,9 +591,12 @@ class JointBlockV2(nn.Module):
         else:
             self.exp_n1 = RMSNorm(cfg.expert_hidden, cfg.rms_norm_eps)
             self.exp_n2 = RMSNorm(cfg.expert_hidden, cfg.rms_norm_eps)
-        self.exp_q = nn.Linear(cfg.expert_hidden, inner)
-        self.exp_k = nn.Linear(cfg.expert_hidden, cfg.action_num_key_value_heads * D)
-        self.exp_v = nn.Linear(cfg.expert_hidden, cfg.action_num_key_value_heads * D)
+        # expert 走 Qwen2：Qwen2Attention 里 q/k/v 硬编码 bias=True，o_proj bias=False
+        self.exp_q = nn.Linear(cfg.expert_hidden, inner, bias=cfg.expert_attn_bias)
+        self.exp_k = nn.Linear(cfg.expert_hidden, cfg.action_num_key_value_heads * D,
+                               bias=cfg.expert_attn_bias)
+        self.exp_v = nn.Linear(cfg.expert_hidden, cfg.action_num_key_value_heads * D,
+                               bias=cfg.expert_attn_bias)
         self.exp_o = nn.Linear(inner, cfg.expert_hidden, bias=False)
 
         # ---- Expert FFN：v2 用 MoE ----
@@ -546,59 +607,84 @@ class JointBlockV2(nn.Module):
             self.exp_ffn = SwiGLU(cfg.expert_hidden, cfg.expert_hidden * 2, bias=False)
 
     def forward(self, vlm_x, exp_x, att_mask, position_ids, time_cond=None,
-                rope_cos=None, rope_sin=None):
+                rope_cos=None, rope_sin=None, past_kv=None, use_cache=False,
+                fill_kv_cache=False):
+        """单层联合注意力，支持 KV cache（对应上游 `handle_kv_cache`）。
+
+        【第七阶段审计 P24】补齐 v2 的推理 KV cache（v1 早已实现，v2 一直缺失）。
+        语义与 v1/上游一致：
+          * fill_kv_cache=True：只前向 **prefix**，把 K/V 存进 cache
+          * use_cache=True, fill_kv_cache=False：只前向 **suffix**，K/V 接到 cache 后
+          * 两者都 False：训练时完整双向计算
+        """
         cfg = self.cfg
-        b, lv, _ = vlm_x.shape
-        le = exp_x.shape[1]
         H, D = cfg.action_num_attention_heads, cfg.action_head_dim
+        b = vlm_x.shape[0] if vlm_x is not None else exp_x.shape[0]
+        lv = vlm_x.shape[1] if vlm_x is not None else 0
+        le = exp_x.shape[1] if exp_x is not None else 0
 
-        n1v = self.vlm_n1(vlm_x)
-        qv = self.vlm_q(n1v).view(b, lv, H, D)
-        kv = self.vlm_k(n1v).view(b, lv, cfg.vlm_num_kv_heads, D)
-        vv = self.vlm_v(n1v).view(b, lv, cfg.vlm_num_kv_heads, D)
+        qv = kv = vv = qe = ke = ve = None
+        if vlm_x is not None:
+            n1v = self.vlm_n1(vlm_x)
+            qv = self.vlm_q(n1v).view(b, lv, H, D)
+            kv = self.vlm_k(n1v).view(b, lv, cfg.vlm_num_kv_heads, D)
+            vv = self.vlm_v(n1v).view(b, lv, cfg.vlm_num_kv_heads, D)
+        if exp_x is not None:
+            n1e = self.exp_n1(exp_x, time_cond)
+            qe = self.exp_q(n1e).view(b, le, H, D)
+            ke = self.exp_k(n1e).view(b, le, cfg.action_num_key_value_heads, D)
+            ve = self.exp_v(n1e).view(b, le, cfg.action_num_key_value_heads, D)
 
-        n1e = self.exp_n1(exp_x, time_cond)
-        qe = self.exp_q(n1e).view(b, le, H, D)
-        ke = self.exp_k(n1e).view(b, le, cfg.action_num_key_value_heads, D)
-        ve = self.exp_v(n1e).view(b, le, cfg.action_num_key_value_heads, D)
+        q_parts, k_parts, v_parts = [], [], []
+        for qq, kk, vv_ in ((qv, kv, vv), (qe, ke, ve)):
+            if qq is not None:
+                q_parts.append(qq); k_parts.append(kk); v_parts.append(vv_)
+        q = torch.cat(q_parts, dim=1) if len(q_parts) > 1 else q_parts[0]
+        k = torch.cat(k_parts, dim=1) if len(k_parts) > 1 else k_parts[0]
+        v = torch.cat(v_parts, dim=1) if len(v_parts) > 1 else v_parts[0]
 
-        # 序列维拼接（与 v1/v2 上游一致）
-        q = torch.cat([qv, qe], dim=1)
-        k = torch.cat([kv, ke], dim=1)
-        v = torch.cat([vv, ve], dim=1)
-
+        # RoPE / M-RoPE（先施加，再进 cache —— 上游 handle_kv_cache 在 RoPE 之后）
         if rope_cos is not None:
-            # 【第六阶段审计 P19】M-RoPE（3 通道位置编码）
             q, k = apply_mrope(q, k, rope_cos, rope_sin, cfg.mrope_section)
         else:
             q = apply_rope(q, position_ids)
             k = apply_rope(k, position_ids)
 
-        q, k, v = (t.transpose(1, 2) for t in (q, k, v))
+        # KV cache
+        if use_cache:
+            if past_kv is None:
+                past_kv = {}
+            if fill_kv_cache:
+                past_kv["k"] = k
+                past_kv["v"] = v
+            else:
+                k = torch.cat([past_kv["k"], k], dim=1)
+                v = torch.cat([past_kv["v"], v], dim=1)
+
+        q_f, k_f, v_f = (t.transpose(1, 2) for t in (q, k, v))
         att = F.scaled_dot_product_attention(
-            q, k, v,
+            q_f, k_f, v_f,
             attn_mask=att_mask[:, None, :, :],
-            enable_gqa=(H != k.shape[1]),
+            enable_gqa=(q_f.shape[1] != k_f.shape[1]),
         )
-        att = att.transpose(1, 2).reshape(b, lv + le, -1)
+        att = att.transpose(1, 2).reshape(b, q.shape[1], -1)
 
-        vlm_x = vlm_x + self.vlm_o(att[:, :lv])
-        exp_x = exp_x + self.exp_o(att[:, lv:])
-        vlm_x = vlm_x + self.vlm_mlp(self.vlm_n2(vlm_x))
+        if vlm_x is not None:
+            vlm_x = vlm_x + self.vlm_o(att[:, :lv])
+            vlm_x = vlm_x + self.vlm_mlp(self.vlm_n2(vlm_x))
+        if exp_x is not None:
+            exp_part = att[:, lv:] if vlm_x is not None else att
+            exp_x = exp_x + self.exp_o(exp_part)
+            if cfg.use_moe:
+                ffn_out, aux = self.exp_ffn(self.exp_n2(exp_x, time_cond))
+                exp_x = exp_x + ffn_out
+                self._last_aux = aux
+            else:
+                exp_x = exp_x + self.exp_ffn(self.exp_n2(exp_x, time_cond))
+                self._last_aux = exp_x.new_zeros(())
+        return vlm_x, exp_x, past_kv
 
-        if cfg.use_moe:
-            ffn_out, aux = self.exp_ffn(self.exp_n2(exp_x, time_cond))
-            exp_x = exp_x + ffn_out
-            self._last_aux = aux
-        else:
-            exp_x = exp_x + self.exp_ffn(self.exp_n2(exp_x, time_cond))
-            self._last_aux = exp_x.new_zeros(())
-        return vlm_x, exp_x
 
-
-# ==========================================================================
-# 主体
-# ==========================================================================
 class TinyVLA2(nn.Module):
     def __init__(self, cfg: TinyVLA2Config):
         super().__init__()
@@ -666,7 +752,7 @@ class TinyVLA2(nn.Module):
         att_masks[:, :2] = True
         return embs, pad_masks, att_masks, time_emb
 
-    def _build_mrope_position_ids(self, img_masks, prefix_pad, suffix_pad):
+    def _mrope_prefix_pos(self, img_masks):
         """构造 3D 位置 id（temporal/height/width），复刻上游
         `build_prefix_position_ids`（Qwen3-VL `get_rope_index`）+ `_build_full_position_ids`。
 
@@ -686,8 +772,8 @@ class TinyVLA2(nn.Module):
         """
         cfg = self.cfg
         b = img_masks.shape[0]
-        gh = gw = cfg.patches_per_side // cfg.spatial_merge      # 8
-        dev = prefix_pad.device
+        gh = gw = cfg.patches_per_side // cfg.spatial_merge      # 14//2 = 7
+        dev = img_masks.device
 
         per_sample = []
         for bi in range(b):
@@ -706,14 +792,20 @@ class TinyVLA2(nn.Module):
             parts.append(tp.unsqueeze(0).expand(3, -1))
             per_sample.append(torch.cat(parts, dim=1))
 
-        prefix_pos = torch.stack(per_sample, 0).permute(1, 0, 2)      # (B,3,L) -> (3,B,L)
+        return torch.stack(per_sample, 0).permute(1, 0, 2)            # (B,3,L) -> (3,B,L)
 
-        # suffix：接在 prefix 有效位置之后，3 通道相同（同上游）
+    def _mrope_suffix_pos(self, prefix_pos, prefix_pad, suffix_pad):
+        """suffix 位置：接在 prefix 有效位置的 max+1 之后，3 通道相同（同上游）。"""
         valid = prefix_pos.masked_fill(~prefix_pad.unsqueeze(0), 0)
         prefix_offsets = valid.amax(dim=2).amax(dim=0) + 1            # (B,)
         suffix_1d = prefix_offsets[:, None] + torch.cumsum(suffix_pad.long(), dim=1) - 1
-        suffix_pos = suffix_1d.unsqueeze(0).expand(3, -1, -1)
-        return torch.cat([prefix_pos, suffix_pos], dim=-1)            # (3,B,315)
+        return suffix_1d.unsqueeze(0).expand(3, -1, -1)               # (3,B,suffix)
+
+    def _build_mrope_position_ids(self, img_masks, prefix_pad, suffix_pad):
+        """(3,B,total) 完整位置 id（供自检/可视化用）。"""
+        pp = self._mrope_prefix_pos(img_masks)
+        sp = self._mrope_suffix_pos(pp, prefix_pad, suffix_pad)
+        return torch.cat([pp, sp], dim=-1)
 
     def _joint_forward(self, prefix_embs, prefix_pad, prefix_att,
                        suffix_embs, suffix_pad, suffix_att, time_emb, img_masks=None):
@@ -725,14 +817,16 @@ class TinyVLA2(nn.Module):
         # 【第六阶段审计 P19】M-RoPE：cos/sin 与层无关，只算一次
         rope_cos = rope_sin = None
         if self.mrope is not None:
-            full_pos = self._build_mrope_position_ids(img_masks, prefix_pad, suffix_pad)
-            rope_cos, rope_sin = self.mrope(full_pos)                 # (3,B,L,D)
+            prefix_pos = self._mrope_prefix_pos(img_masks)
+            suffix_pos = self._mrope_suffix_pos(prefix_pos, prefix_pad, suffix_pad)
+            full_pos = torch.cat([prefix_pos, suffix_pos], dim=-1)
+            rope_cos, rope_sin = self.mrope(full_pos, self.cfg.mrope_section)   # (B,L,D)
 
         vlm_x, exp_x = prefix_embs, suffix_embs
         aux = prefix_embs.new_zeros(())
         for blk in self.blocks:
-            vlm_x, exp_x = blk(vlm_x, exp_x, att_2d, position_ids, time_emb,
-                               rope_cos=rope_cos, rope_sin=rope_sin)
+            vlm_x, exp_x, _ = blk(vlm_x, exp_x, att_2d, position_ids, time_emb,
+                                  rope_cos=rope_cos, rope_sin=rope_sin)
             aux = aux + getattr(blk, "_last_aux", aux)
         vlm_x = self.vlm_norm(vlm_x)
         exp_x = self.exp_norm(exp_x, time_emb)
@@ -763,23 +857,102 @@ class TinyVLA2(nn.Module):
             losses = F.mse_loss(u_t, v_t, reduction="none")
         return losses, aux
 
+    # ---------------- 推理：prefix 只算一次（KV cache） ----------------
+    def build_prefix_cache(self, prefix_embs, prefix_pad, prefix_att, img_masks):
+        """前向一次 prefix，缓存每层 K/V（对应上游 use_cache + fill_kv_cache=True）。
+
+        【第七阶段审计 P24】补齐 v2 推理 KV cache。与 v1 的差别：
+          * M-RoPE：prefix 的 cos/sin 这里算一次；suffix 各自算
+            （interleaving 只沿 head_dim，分开算与合算等价）
+          * AdaRMSNorm 的 time_cond：VLM 流不用，传 None
+        """
+        cfg = self.cfg
+        att_2d = make_att_2d_masks(prefix_pad, prefix_att)
+        position_ids = torch.cumsum(prefix_pad.to(torch.int32), dim=1) - 1
+
+        rope_cos = rope_sin = None
+        prefix_pos = None
+        if self.mrope is not None:
+            prefix_pos = self._mrope_prefix_pos(img_masks)
+            rope_cos, rope_sin = self.mrope(prefix_pos, cfg.mrope_section)
+
+        vlm_x = prefix_embs
+        cache = []
+        for blk in self.blocks:
+            vlm_x, _, kv = blk(vlm_x, None, att_2d, position_ids, None,
+                               rope_cos=rope_cos, rope_sin=rope_sin,
+                               past_kv=None, use_cache=True, fill_kv_cache=True)
+            cache.append(kv)
+        return cache, prefix_pos, position_ids
+
+    def predict_velocity(self, state, x_t, timestep, cache, prefix_pad,
+                         prefix_pos, prefix_position_ids):
+        """给定 cache，只前向 suffix，算出速度场 v_t（对应上游 predict_velocity）。"""
+        cfg = self.cfg
+        suffix_embs, suffix_pad, suffix_att, time_emb = self.embed_suffix(state, x_t, timestep)
+
+        suffix_len = suffix_pad.shape[1]
+        b, prefix_len = prefix_pad.shape
+
+        prefix_pad_2d = prefix_pad[:, None, :].expand(b, suffix_len, prefix_len)
+        suffix_att_2d = make_att_2d_masks(suffix_pad, suffix_att)
+        full_att_2d = torch.cat([prefix_pad_2d, suffix_att_2d], dim=2)
+
+        prefix_offsets = torch.sum(prefix_pad, dim=-1)[:, None]
+        position_ids = prefix_offsets + torch.cumsum(suffix_pad.to(torch.int32), dim=1) - 1
+
+        rope_cos = rope_sin = None
+        if self.mrope is not None:
+            suffix_pos = self._mrope_suffix_pos(prefix_pos, prefix_pad, suffix_pad)
+            rope_cos, rope_sin = self.mrope(suffix_pos, cfg.mrope_section)
+
+        exp_x = suffix_embs
+        aux = exp_x.new_zeros(())
+        for blk, kv in zip(self.blocks, cache):
+            _, exp_x, _ = blk(None, exp_x, full_att_2d, position_ids, time_emb,
+                              rope_cos=rope_cos, rope_sin=rope_sin,
+                              past_kv=kv, use_cache=True, fill_kv_cache=False)
+            aux = aux + getattr(blk, "_last_aux", aux)
+        exp_x = self.exp_norm(exp_x, time_emb)
+        return self.action_out_proj(exp_x[:, -cfg.chunk_size:])
+
     @torch.no_grad()
-    def sample_actions(self, images, img_masks, state, lang_tokens, lang_masks, noise=None):
+    def sample_actions(self, images, img_masks, state, lang_tokens, lang_masks,
+                       noise=None, use_cache=True):
+        """10 步 Euler 积分去噪。对应上游 `sample_actions`。
+
+        【第七阶段审计 P24】默认走 KV cache（prefix 只编码一次），
+        与原版推理流程一致；use_cache=False 保留旧的「每步全量重算」路径用于对照。
+        """
         cfg = self.cfg
         b = state.shape[0]
         if noise is None:
             noise = torch.randn((b, cfg.chunk_size, cfg.max_action_dim),
                                 device=state.device, dtype=state.dtype)
-        p_emb, p_pad, p_att = self.embed_prefix(images, img_masks, lang_tokens, lang_masks)
+
+        prefix_embs, prefix_pad, prefix_att = self.embed_prefix(
+            images, img_masks, lang_tokens, lang_masks)
 
         dt = -1.0 / cfg.num_denoise_steps
         x_t = noise
         time = torch.ones(b, device=state.device, dtype=torch.float32)
+
+        if not use_cache:
+            while time[0] >= -dt / 2:
+                suffix_embs, suffix_pad, suffix_att, time_emb = self.embed_suffix(state, x_t, time)
+                _, exp_out, _ = self._joint_forward(
+                    prefix_embs, prefix_pad, prefix_att, suffix_embs, suffix_pad,
+                    suffix_att, time_emb, img_masks=img_masks)
+                v_t = self.action_out_proj(exp_out[:, -cfg.chunk_size:])
+                x_t = x_t + dt * v_t
+                time = time + dt
+            return x_t
+
+        cache, prefix_pos, prefix_pos_ids = self.build_prefix_cache(
+            prefix_embs, prefix_pad, prefix_att, img_masks)
         while time[0] >= -dt / 2:
-            s_emb, s_pad, s_att, t_emb = self.embed_suffix(state, x_t, time)
-            _, exp_out, _ = self._joint_forward(p_emb, p_pad, p_att, s_emb, s_pad, s_att,
-                                                t_emb, img_masks=img_masks)
-            v_t = self.action_out_proj(exp_out[:, -cfg.chunk_size:])
+            v_t = self.predict_velocity(state, x_t, time, cache, prefix_pad,
+                                        prefix_pos, prefix_pos_ids)
             x_t = x_t + dt * v_t
             time = time + dt
         return x_t

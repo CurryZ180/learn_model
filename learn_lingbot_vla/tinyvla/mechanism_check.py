@@ -231,6 +231,29 @@ def main() -> int:
                   "gate_proj 置零后输出改变（门控真实参与计算）",
                   f"max|diff|={(o1-o2).abs().max().item():.4f}")
 
+        head("B3. 窗口注意力：必须真的限制可见范围（P22）")
+        # 【第七阶段审计 P22】Qwen2.5-VL vision 用 window + full 混合注意力。
+        # 因果检验：把窗口掩码置空（退化为全局注意力），输出必须改变。
+        _orig_bwm = model.vision._build_window_mask
+        with torch.no_grad():
+            o_win = model.vision(x)
+            model.vision._build_window_mask = lambda *a, **k: None
+            o_full = model.vision(x)
+            model.vision._build_window_mask = _orig_bwm
+        d_win = (o_win - o_full).abs().max().item()
+        ok &= chk(d_win > 1e-4, f"B13 窗口注意力 vs 全注意力输出不同（{d_win:.4f}）",
+                  "窗口掩码真实生效，非死代码")
+        # 窗口结构本身：4 个窗口 x 64 token
+        mk = model.vision._build_window_mask(cfg.patches_per_side, 1, x.device)[0, 0]
+        n_vis = int(mk.sum().item())
+        win = cfg.vision_window_size // cfg.patch_size
+        n_win = (cfg.patches_per_side // win) ** 2
+        tok_per_win = win * win          # 每窗口覆盖的 patch 数（8x8=64）
+        ok &= chk(n_win == 4 and n_vis == n_win * tok_per_win ** 2
+                  and int(mk.sum(1)[0].item()) == tok_per_win,
+                  f"B14 窗口结构：{n_win} 窗口 x {tok_per_win} token = {n_vis} 可见对",
+                  f"窗口边长 {win} patch，每 token 可见 {int(mk.sum(1)[0].item())} 个")
+
         head("C. 双流结构：交互方向必须与掩码语义一致")
 
         pref, ppad, patt = model.embed_prefix(imgs, imask, langs, lmask)

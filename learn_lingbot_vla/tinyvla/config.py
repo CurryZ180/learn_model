@@ -72,17 +72,35 @@ class TinyVLAConfig:
     # 教学版原来写死 head_dim=128，导致 vlm_hidden=256 时 q 输出 2048（8x 扩张），
     # 与上游"VLM 无扩张"的结构不符。现改为 head_dim = vlm_hidden // num_heads。
     head_dim: int = 16          # = vlm_hidden(256) // num_heads(16)
-    # Vision 的 head 数与 head_dim 独立（上游 vision: head_dim = dim // num_heads，
-    # 且 qkv = Linear(dim, dim*3)，即 num_heads*head_dim == vision_hidden）
-    vision_num_heads: int = 4
+    # 【第七阶段审计 P21】上游 Qwen2.5-VL-3B vision_config.num_heads = 16，
+    # head_dim = 1280/16 = 80；教学版 hidden 缩到 128，保持 head 数 16
+    # -> head_dim = 128/16 = 8（比例 1/16 与上游一致）。
+    vision_num_heads: int = 16
+    # 上游 vision intermediate_size=3420 / hidden=1280 = 2.672x
+    # 教学版 128*2.672 = 342
+    vision_mlp_intermediate: int = 342
+    # 【第七阶段审计 P22】Qwen2.5-VL vision 采用 window + full 混合注意力：
+    #   vision_config: window_size=112, fullatt_block_indexes=[7,15,23,31], depth=32
+    #   即：除第 7/15/23/31 层用全局注意力外，其余层用 112px 窗口注意力。
+    # 窗口覆盖 112/14 = 8 个 patch；教学版 16 patch/边 -> 每边 2 个窗口，共 4 个。
+    # 教学版只有 2 层且 0/1 都不在 fullatt 列表里 -> 两层都用窗口注意力（与上游一致）。
+    vision_window_size: int = 112
+    vision_fullatt_block_indexes: tuple = (7, 15, 23, 31)
 
     # ---------------- 模型容量（可缩放） ----------------
+    # 【第七阶段审计 P21】内部宽度比例严格对齐上游 Qwen2.5-VL-3B / LingBot-VLA v1：
+    #   vlm_hidden  256  = 2048/8
+    #   vlm_ffn    1376  = 256 * 11008/2048   (5.375x)
+    #   expert_hidden 96 = 256 * 768/2048     (0.375x)
+    #   expert_ffn   344 = 96  * 2752/768     (3.583x)
+    # 关键：expert q_proj 输出必须 = num_heads*head_dim = 256，
+    #       上游 768->2048 是 2.67x；教学版 96->256 也是 2.67x ✓ 比例精确一致
     vlm_hidden: int = 256
     vlm_layers: int = 2
-    vlm_ffn: int = 512
-    expert_hidden: int = 192      # 上游叫 proj_width 的来源
+    vlm_ffn: int = 1376
+    expert_hidden: int = 96       # 上游 768；0.375x 比例与上游一致
     expert_layers: int = 2
-    expert_ffn: int = 384
+    expert_ffn: int = 344
     vision_hidden: int = 128
     vision_layers: int = 2
     vocab_size: int = 4096

@@ -283,7 +283,7 @@ python -m tinyvla2.train --steps 600 --optimizer adamw --out runs/v2_adamw
 
 ## 5. 实测结果
 
-tiny 预设（5.32M 参数），CPU 约 1.5 秒/步：
+tiny 预设（19.6M 参数），CPU 约 1.2 秒/步（严格采用上游 lr=1e-4）：
 
 | 指标 | 值 |
 |---|---|
@@ -569,6 +569,95 @@ suffix 首 token: [96,96,96]      ← 文本末 95 + 1
 
 ---
 
+## 6.97 第七阶段：按 Qwen3-VL 真实配置全面重做
+
+> 这一节是**最重要的一次自我纠错**。前几轮没有 Qwen3-VL 的真实配置文件，
+> 用 Qwen2.5-VL 的规律类推，导致多处「修复」本身是错的。
+
+### 取证
+
+| 证据 | 来源 |
+|---|---|
+| Qwen3-VL-4B 配置 | `Qwen/Qwen3-VL-4B-Instruct/config.json` |
+| 建模源码 | `transformers` v4.57.3 `modeling_qwen3_vl.py` |
+| 图像处理器 | `preprocessor_config.json` → `Qwen2VLImageProcessorFast`（patch 顺序同 Qwen2-VL 的 2×2 分组） |
+
+### 数据维度修正（最关键）
+
+`vision_config.patch_size = 16`（**不是** Qwen2.5-VL 的 14！）
+
+| 维度 | 旧（错） | 新（正确） |
+|---|---|---|
+| patch_size | 14 | **16** |
+| num_patches | 256 | **196** |
+| patch_flat_dim | 1176 | **1536** = 3×2×16×16 |
+| token/相机 | 64 | **49** = (224/16/2)² |
+| 图像 token | 192 | **147** |
+| prefix_len | 264 | **219** |
+| total_seq | 315 | **270** |
+
+### 与 Qwen2.5-VL 的 6 处 vision 结构差异（全部已修）
+
+| 组件 | Qwen3-VL | Qwen2.5-VL |
+|---|---|---|
+| Vision MLP | **普通两层 GELU-tanh** | SwiGLU |
+| patch_embed bias | **True** | False |
+| Block norm | **LayerNorm** | RMSNorm |
+| Merger norm | **LayerNorm** | RMSNorm |
+| 位置编码 | **学习式 pos_embed（48×48 双线性插值）+ 2D RoPE** | 仅 2D RoPE |
+| vision MLP 宽度 | 4096/1024 = 4× | 3420/1280 = 2.67× |
+
+### 主模型 attention 修正
+
+| 项 | 上游（config 确认） | 旧（错） | 现 |
+|---|---|---|---|
+| num_heads | **32** | 16 | ✅ 32 |
+| kv_heads | **8** | 2 | ✅ 8 |
+| head_dim | 128（相对 2560 有 **1.60×** 扩张） | 16（假设无扩张） | ✅ 32（同比例） |
+| attention_bias | **False** | True | ✅ False |
+
+### M-RoPE 三处修正
+
+```python
+# 上游是 INTERLEAVED（Qwen2-VL 才是 chunked）
+freqs_t = freqs[0]
+for dim, offset in enumerate((1, 2), start=1):
+    idx = slice(offset, mrope_section[dim] * 3, 3)
+    freqs_t[..., idx] = freqs[dim, ..., idx]
+```
+
+| 项 | 上游 | 旧（错） | 现 |
+|---|---|---|---|
+| 布局 | interleaved | chunked | ✅ |
+| rope_theta | **5,000,000** | 10000 | ✅ 5e6 |
+| mrope_section | **[24,20,20]** | [16,24,24] 类推 | ✅ **(6,5,5)** 同比例 |
+
+### 补齐推理 KV cache（P24）
+
+v1 早就有，v2 一直缺失。现实现 `build_prefix_cache` / `predict_velocity`，
+`sample_actions` 默认走 cache。
+
+```
+✓ 数值等价 max|diff| = 7.15e-07
+✓ 速度 256ms -> 63ms（4.1x）
+✓ cache K 长度 219 == prefix_len
+```
+
+### 最终比例对照（全部统一缩放）
+
+| 项 | 上游 | 教学版 | 比例 |
+|---|---|---|---|
+| num_heads / kv_heads / vision_heads | 32 / 8 / 16 | 32 / 8 / 16 | **1.000** |
+| rope_theta | 5e6 | 5e6 | **1.000** |
+| vlm_hidden / head_dim / vlm_ffn / expert_hidden | — | — | **0.250** |
+| vision_hidden / vision_head_dim | — | — | **0.125** |
+
+关键比例：
+- VLM q 输出 / hidden = **1.600**（上游 1.600）
+- expert q 输出 / hidden = **5.333**（上游 5.333）
+
+---
+
 ## 7. 代码地图：v2 教学版 ↔ 上游 v2
 
 | 教学版 | 上游 v2 | 说明 |
@@ -597,7 +686,7 @@ suffix 首 token: [96,96,96]      ← 文本末 95 + 1
 | max dim | 32 | **55** |
 | prefix 注意力 | 双向 | **因果** |
 | 优化器 | AdamW | **Muon** |
-| 参数量 | 4.0M | 5.32M |
+| 参数量 | 4.75M | 19.6M |
 
 **建议阅读顺序**：先 v1（理解 flow matching 与双流结构）→ 再 v2（看增量）。
 两边的 `verify_dims` 都可以跑，对照着看维度表最直观。

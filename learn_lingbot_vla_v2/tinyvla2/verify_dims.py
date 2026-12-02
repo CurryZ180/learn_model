@@ -24,34 +24,28 @@ from .model import TinyVLA2, count_params, expert_param_breakdown, make_att_2d_m
 # 上游 v2 源码里的硬编码/默认值（每行注明出处）
 UPSTREAM_V2 = {
     "image_size": (224, "configs/vla/robotwin/robotwin.yaml (对齐 v1)"),
-    "patch_size": (14, "Qwen3-VL vision_config.patch_size"),
+    # 【第七阶段审计 P20】由 Qwen/Qwen3-VL-4B-Instruct/config.json 确认
+    "patch_size": (16, "Qwen3-VL vision_config.patch_size = 16（Qwen2.5-VL 才是 14）"),
     "temporal_patch_size": (2, "Qwen3-VL vision_config.temporal_patch_size"),
     "spatial_merge": (2, "Qwen3-VL vision_config.spatial_merge_size"),
-    "patch_flat_dim": (1176, "3*2*14*14 = 1176"),
+    "patch_flat_dim": (1536, "3*2*16*16 = 1536"),
     "num_cameras": (3, "robotwin.yaml: top / wrist_left / wrist_right"),
-    "tokens_per_camera": (64, "256 patch / 4"),
-    "num_image_tokens": (192, "3 x 64"),
+    "tokens_per_camera": (49, "224/16=14 -> 196 patch / 4 = 49"),
+    "num_image_tokens": (147, "3 x 49"),
     "tokenizer_max_length": (72, "robotwin.yaml: tokenizer_max_length"),
     "chunk_size": (50, "LingbotVLAConfig.chunk_size 默认 50"),
     "max_state_dim": (55, "robotwin.yaml: max_state_dim 55 (v1 是 32)"),
     "max_action_dim": (55, "robotwin.yaml: max_action_dim 55 (v1 是 32)"),
     "padded_dim": (16, "pad_and_concat: arm 补到 14 + effector 2"),
     "real_action_dim": (14, "joint_mask 为 True 的数量"),
-    "prefix_len": (264, "192 视觉 + 72 语言"),
+    "prefix_len": (219, "147 视觉 + 72 语言"),
     "suffix_len": (51, "1 state + 50 action"),
     "num_denoise_steps": (10, "LingbotVLAConfig.num_steps"),
-    "vlm_num_heads": (16, "Qwen3-VL-4B: num_attention_heads=16"),
-    # 【第五阶段审计 P17】head_dim 按关系式对齐（= hidden // num_heads），
-    # 上游 128 来自 2048/16；教学版 256/16=16
-    "vlm_head_dim": (16, "= vlm_hidden(256)//vlm_num_heads(16)，上游同关系式 2048/16=128"),
-    # 【审计修正 P3】这一项**故意不与上游配置值 32 对齐**：
-    # 上游 robotwin.yaml 写 action_num_attention_heads=32，但 VLM 侧是 Qwen3-VL-4B，
-    # 其原生头数在仓库内无法确认（缺 model config 实文件）-> 证据不足。
-    # 而 modeling_lingbot_vla_v2.py:331-355 的 torch.cat(q, dim=1) 要求两路
-    # num_heads 相等，否则直接报错。教学版选择「两边同头数」(16) 以保证结构自洽，
-    # 这是可验证的正确选择；32 头保留为待证实的上游取值。
-    "action_num_attention_heads": (16, "审计 P3：必须 == vlm_num_heads（cat(dim=1) 硬约束）；上游配置值 32 待证实"),
-    "action_head_dim": (16, "必须 == vlm_head_dim（拼接硬约束）"),
+    "vlm_num_heads": (32, "Qwen3-VL-4B text_config.num_attention_heads=32"),
+    "vlm_num_kv_heads": (8, "Qwen3-VL-4B text_config.num_key_value_heads=8"),
+    "vlm_head_dim": (32, "= 640*128/2560，保持上游 1.60x 扩张"),
+    "action_num_attention_heads": (32, "上游 32，且 VLM 侧也是 32（已由 config 确认）"),
+    "action_head_dim": (32, "必须 == vlm_head_dim（拼接硬约束）"),
     "token_num_experts": (32, "robotwin.yaml: token_num_experts (教学版缩到 8)"),
     "token_top_k": (4, "robotwin.yaml: token_top_k=4"),
     "router_activation": ("sigmoid", "robotwin.yaml: router_activation"),
