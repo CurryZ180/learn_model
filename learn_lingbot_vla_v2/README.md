@@ -501,6 +501,74 @@ def forward(self, x):
 
 ---
 
+## 6.95 第六阶段审计修复：M-RoPE 与 AdaRMSNorm（P19 / P18）
+
+### P19：v2 用的不是普通 RoPE，而是 M-RoPE
+
+上游 `modeling_lingbot_vla_v2.py:275-277`：
+```python
+def apply_mrope(self, query_states, key_states, position_ids):
+    position_embeddings = self.qwenvl.model.language_model.rotary_emb(query_states, position_ids)
+    return apply_rotary_pos_emb(query_states, key_states, *position_embeddings, unsqueeze_dim=2)
+```
+而 `position_ids` 是 **3D**（`_build_full_position_ids:747`）：
+```python
+suffix_position_ids = suffix_1d.unsqueeze(0).expand(3, -1, -1)     # 3 个通道
+```
+
+即 **M-RoPE（Multimodal RoPE）**：temporal / height / width 三通道分别编码。
+教学版此前用普通 1D RoPE —— **机制缺失**，与「Vision 的 2D-RoPE」是两套不同机制。
+
+**修复**：新增 `MRotaryEmbedding` + `apply_mrope` + `_build_mrope_position_ids`，
+复刻 `get_rope_index` 的位置 id 构造语义：
+
+| 位置 | 3 通道取值 |
+|---|---|
+| 图像 token | `t=0`（单帧），`h/w` 为 merge 后 8×8 网格坐标 + offset |
+| 每张图后 | `offset += max(1, 8, 8) = 8` |
+| 文本 token | 线性位置，3 通道相同 |
+| suffix | `max(prefix_pos)+1` 之后线性递增，3 通道相同 |
+
+**实测位置 id**：
+```
+图像前 3 token:  通道t=[0,0,0]  通道h=[0,0,0]  通道w=[0,1,2]
+文本首 token:    [24,24,24]      ← 3 相机 × 8
+suffix 首 token: [96,96,96]      ← 文本末 95 + 1
+```
+
+**机制级检验**（防止死代码）：
+```
+✓ M-RoPE 被调用（桩替换后前向崩溃）
+✓ 改变 h 通道 → cos 改变（1.9947）
+✓ 3 通道相同 vs 不同 → 编码不同（1.9900，证明真 M-RoPE 非 1D）
+```
+
+> ⚠️ **证据不足**：`mrope_section` 的确切值需 `transformers==4.57.3` 的
+> `qwen3_vl` 源码确认（本机 4.51.3 无此模块）。已保留 Qwen2.5-VL 公开的
+> `16:24:24` 比例并按本版 `head_dim/2=8` 缩放为 `(2,3,3)`，设为可配置项。
+> **机制已忠实实现，频段参数待确认。**
+
+### P18：AdaRMSNorm 初始化与公式写法
+
+上游实际是 `gamma.bias=0` 且用 `(1+gamma)*x+beta`
+（注释写「bias=1」但代码是 `zeros_`）。教学版原为 `bias=1` + `g*x`，
+**从零训练数值等价，但加载上游权重会得到全 0 输出**。已改为与上游逐字一致。
+
+### 本轮的另一项工作：直接加载上游源码做数值对比
+
+不再只靠「读代码推断」，而是 import 上游模块逐函数比对：
+
+| 函数 | 结果 |
+|---|---|
+| `apply_rope` | **0.000e+00** |
+| `make_att_2d_masks` | 完全相等 |
+| `create_sinusoidal_pos_embedding` | **0.000e+00** |
+| `sample_beta` | **0.000e+00** |
+| `RMSNorm` vs `Qwen2RMSNorm` | **0.000e+00** |
+| `VisionRotaryEmbedding` | **0.000e+00** |
+
+---
+
 ## 7. 代码地图：v2 教学版 ↔ 上游 v2
 
 | 教学版 | 上游 v2 | 说明 |

@@ -197,6 +197,43 @@ def main() -> int:
                   "B8 action token 可见全部 prefix+state+其他 action")
         ok &= chk(not bool(M.all()), "B9 掩码不是全 True（屏蔽真实存在）")
 
+        head("B0. M-RoPE：必须真的被执行（P19）")
+        # 【第六阶段审计 P19】上游 v2 用 apply_mrope（3 通道位置编码）。
+        # 先证明它真实参与计算（吸取 P2-b「死代码」教训）。
+        ok &= chk(model.mrope is not None, "M-RoPE 模块存在且启用")
+        _boom_m = Boom("mrope")
+        _orig_mrope = model.mrope
+        model.mrope = _boom_m
+        try:
+            with torch.no_grad():
+                model(imgs, imask, state, langs, lmask, actions)
+            ok &= chk(False, "M-RoPE 被调用", "（前向成功 → 死代码）")
+        except Exception as e:
+            ok &= chk("MECHANISM_CALLED" in str(e) or "mrope" in str(e),
+                      "M-RoPE 被调用（前向崩溃）")
+        finally:
+            model.mrope = _orig_mrope
+
+        # 因果敏感性：改变 position_ids 必须改变输出
+        with torch.no_grad():
+            _pe, _pp, _pa = model.embed_prefix(imgs, imask, langs, lmask)
+            _se, _sp, _sa, _te = model.embed_suffix(state, actions, torch.full((b,), 0.5))
+            pos1 = model._build_mrope_position_ids(imask, _pp, _sp)
+            # 把 h 通道整体 +3，看输出是否改变
+            c1, s1 = model.mrope(pos1)
+            pos2 = pos1.clone(); pos2[1] += 3
+            c2, s2 = model.mrope(pos2)
+        ok &= chk((c1 - c2).abs().max().item() > 1e-3,
+                  "改变 h 通道位置 → cos 改变（通道真实参与）",
+                  f"max|diff|={(c1-c2).abs().max().item():.4f}")
+        # 三通道必须彼此独立产生不同编码（否则退化为 1D）
+        with torch.no_grad():
+            pos_all_same = pos1[0:1].expand(3, -1, -1).contiguous()
+            c_same, _ = model.mrope(pos_all_same)
+        ok &= chk((c1 - c_same).abs().max().item() > 1e-3,
+                  "3 通道相同 vs 不同 → 编码不同（真 M-RoPE，非 1D）",
+                  f"max|diff|={(c1-c_same).abs().max().item():.4f}")
+
         head("B2. FFN 结构：必须是 SwiGLU（含 MoE 专家）")
         # 【第五阶段审计 P14】上游 Qwen2MLP / Qwen2_5_VLMLP /
         # Qwen2MoeRoutedExpertMLP / Qwen2MoeSharedExpertMLP 全部是
@@ -242,10 +279,10 @@ def main() -> int:
 
         # C1 — 改 VLM 的 q，expert 输出**必须**改变（expert 能看到 VLM）
         with torch.no_grad():
-            _, e1, _ = model._joint_forward(pref, ppad, patt, se, spad, satt, t_emb)
+            _, e1, _ = model._joint_forward(pref, ppad, patt, se, spad, satt, t_emb, img_masks=imask)
             w = model.blocks[0].vlm_q.weight.clone()
             model.blocks[0].vlm_q.weight.zero_()
-            _, e2, _ = model._joint_forward(pref, ppad, patt, se, spad, satt, t_emb)
+            _, e2, _ = model._joint_forward(pref, ppad, patt, se, spad, satt, t_emb, img_masks=imask)
             model.blocks[0].vlm_q.weight.copy_(w)
         dc = (e1 - e2).abs().max().item()
         ok &= chk(dc > 1e-4, f"C1 改 VLM 的 q → expert 输出改变（{dc:.4f}）",
@@ -254,10 +291,10 @@ def main() -> int:
         # C2 — 改 expert 的 q，VLM 输出**不应该**改变（掩码隔离）
         # 这是一条「反向否定」检验：如果这里变了，说明掩码失效、prefix 被污染
         with torch.no_grad():
-            v1_, _, _ = model._joint_forward(pref, ppad, patt, se, spad, satt, t_emb)
+            v1_, _, _ = model._joint_forward(pref, ppad, patt, se, spad, satt, t_emb, img_masks=imask)
             w = model.blocks[0].exp_q.weight.clone()
             model.blocks[0].exp_q.weight.zero_()
-            v2_, _, _ = model._joint_forward(pref, ppad, patt, se, spad, satt, t_emb)
+            v2_, _, _ = model._joint_forward(pref, ppad, patt, se, spad, satt, t_emb, img_masks=imask)
             model.blocks[0].exp_q.weight.copy_(w)
         dv = (v1_ - v2_).abs().max().item()
         ok &= chk(dv < 1e-6, f"C2 改 expert 的 q → VLM 输出不变（{dv:.2e}）",

@@ -110,6 +110,25 @@ class TinyVLA2Config:
     # ---------------- v2 关键变化 4：vlm_causal ----------------
     vlm_causal: bool = True
 
+    # ---------------- v2 关键变化 5：M-RoPE（多模态 3D RoPE）----------------
+    # 【第六阶段审计 P19】上游 v2 用 `apply_mrope`
+    # （modeling_lingbot_vla_v2.py:275-277）：
+    #     position_embeddings = self.qwenvl.model.language_model.rotary_emb(q, position_ids)
+    #     apply_rotary_pos_emb(q, k, *position_embeddings)
+    # 其中 position_ids 是 **3D**（temporal/height/width 三通道，见
+    # _build_full_position_ids 里 suffix_position_ids.unsqueeze(0).expand(3,-1,-1)），
+    # 由 Qwen3-VL 的 get_rope_index 生成。这就是 Qwen-VL 系列的 M-RoPE。
+    # 教学版此前用普通 1D RoPE，属机制缺失。
+    #
+    # mrope_section：沿 head_dim 把频段切成 3 段，第 i 段用第 i%3 个位置通道。
+    #   上游 Qwen2.5-VL 公开配置为 [16,24,24]（和为 head_dim/2 = 64，head_dim=128）。
+    #   ⚠️ 证据不足：Qwen3-VL-4B 的确切 section 值需 transformers 4.57.3 的
+    #   qwen3_vl 源码确认，本机为 4.51.3 无法读取。这里**保留同一比例**
+    #   16:24:24 并按本教学版 head_dim(16)/2=8 缩放到 (2,3,3)。
+    #   若日后确认具体值，只需改这一项。
+    mrope_section: tuple = (2, 3, 3)   # 和 = head_dim/2 = 8
+    use_mrope: bool = True
+
     # ---------------- 模型容量（可缩放） ----------------
     vlm_hidden: int = 256
     vlm_layers: int = 2

@@ -100,7 +100,8 @@ learn_lingbot_vla_v2 (v2) ── 再读：MoE + AdaRMSNorm + woclip + 55 维 + �
 | [FIXES_修改追踪记录.md](FIXES_修改追踪记录.md) | P4/P5 修复追踪 | — |
 | [AUDIT3_独立复审报告.md](AUDIT3_独立复审报告.md) | 独立复审，发现 **P2 是死代码** | ❌ 不通过 |
 | [AUDIT4_修复后独立复审报告.md](AUDIT4_修复后独立复审报告.md) | 修复后复审（独立重算验证） | ✅ 有条件通过 |
-| [AUDIT5_第五阶段独立审计与修复报告.md](AUDIT5_第五阶段独立审计与修复报告.md) | **再次独立审计：发现 FFN 全部不是 SwiGLU** | ✅ **有条件通过（96 分）** |
+| [AUDIT5_第五阶段独立审计与修复报告.md](AUDIT5_第五阶段独立审计与修复报告.md) | 再审计：发现 FFN 全部不是 SwiGLU | ✅ 有条件通过（96 分） |
+| [AUDIT6_第六阶段独立核查与修复报告.md](AUDIT6_第六阶段独立核查与修复报告.md) | **再核查：发现 v2 缺失 M-RoPE**（并改为直接加载上游源码逐函数对比） | ✅ **有条件通过（97 分）** |
 
 两份最值得读的记录：
 
@@ -111,8 +112,15 @@ learn_lingbot_vla_v2 (v2) ── 再读：MoE + AdaRMSNorm + woclip + 55 维 + �
   输入输出维度完全一样，所以形状检查全部通过，前四轮都没发现。
   这催生了「模块内部参数结构逐类对照」的检查项。
 
-两个教训合起来就是：
-> 「代码存在」≠「被执行」；「维度正确」≠「结构正确」。
+**第六阶段**又推进了一层：改为**直接 import 上游源码模块**做逐函数数值对比
+（`apply_rope` / `make_att_2d_masks` / `sample_beta` / `RMSNorm` / vision rope 全部 `0.00e+00`），
+并由此发现 v2 实际用的是 **M-RoPE（3 通道多模态位置编码）**，而非普通 1D RoPE。
+
+三个教训合起来就是：
+> 「代码存在」≠「被执行」；「维度正确」≠「结构正确」；「结构对了」≠「公式细节一致」。
+
+每轮都靠**新的验证手段**发现前一轮手段的盲区：
+桩替换查出死代码 → 结构对照查出 FFN → 源码级数值对比查出 M-RoPE。
 
 详见 [learn_lingbot_vla/README.md](learn_lingbot_vla/README.md) 与
 [learn_lingbot_vla_v2/README.md](learn_lingbot_vla_v2/README.md)。

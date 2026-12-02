@@ -139,6 +139,13 @@ def main() -> int:
     ok &= check(bool(jm[:, 12:14].logical_not().all()) and bool(jm[:, 14:16].all()),
                 "各 chunk 步的 mask 一致（原版用 repeat 构造）")
 
+    # 【第六阶段审计 P19】M-RoPE 检查
+    ok &= check(cfg.use_mrope, "P19 启用 M-RoPE（上游 apply_mrope）")
+    ok &= check(sum(cfg.mrope_section) == cfg.vlm_head_dim // 2,
+                f"mrope_section {cfg.mrope_section} 之和 = {sum(cfg.mrope_section)} "
+                f"== vlm_head_dim/2 = {cfg.vlm_head_dim // 2}",
+                "沿 head_dim 切成 3 段，第 i 段用第 i%3 个位置通道")
+
     print()
     print("=" * 78)
     print("3) 模型前向 + v2 特性")
@@ -150,6 +157,15 @@ def main() -> int:
     ok &= check(tuple(losses.shape) == (2, cfg.chunk_size, cfg.max_action_dim),
                 f"loss {tuple(losses.shape)}", "= (B, chunk, max_action_dim)")
     ok &= check(aux.item() >= 0, f"MoE 辅助损失 = {aux.item():.6f}", "应 >= 0")
+
+    # M-RoPE 的 3D position_ids
+    with torch.no_grad():
+        _pe, _pp, _pa = model.embed_prefix(batch["images"], batch["img_masks"],
+                                           batch["lang_tokens"], batch["lang_masks"])
+        _se = model.embed_suffix(batch["state"], batch["actions"], torch.full((2,), 0.5))
+        pos3d = model._build_mrope_position_ids(batch["img_masks"], _pp, _se[1])
+    ok &= check(tuple(pos3d.shape) == (3, 2, cfg.total_seq_len),
+                f"3D position_ids {tuple(pos3d.shape)}", f"= (3, B, {cfg.total_seq_len})")
     with torch.no_grad():
         acts = model.sample_actions(batch["images"], batch["img_masks"], batch["state"],
                                     batch["lang_tokens"], batch["lang_masks"])

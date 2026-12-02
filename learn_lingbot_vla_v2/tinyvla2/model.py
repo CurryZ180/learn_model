@@ -69,9 +69,19 @@ class AdaRMSNorm(nn.Module):
         self.eps = eps
         self.gamma = nn.Linear(cond_dim, hidden_size)
         self.beta = nn.Linear(cond_dim, hidden_size)
-        # DiT style init：让初始调制为恒等
+        # 【第六阶段审计 P18】DiT style init 必须与上游逐字一致：
+        #   modeling_lingbot_vla.py:212-260
+        #       nn.init.zeros_(self.gamma.weight)
+        #       nn.init.zeros_(self.gamma.bias)     ← 0，不是 1
+        #       nn.init.zeros_(self.beta.weight)
+        #       nn.init.zeros_(self.beta.bias)
+        # 且 forward 用 (1 + gamma)：
+        #       hidden_states = (1 + gamma) * hidden_states + beta
+        # 教学版原来把 gamma.bias 设为 1 并用 g*x（无 1+），
+        # 虽然「从零训练」数值等价，但**加载上游权重会得到 0 输出**
+        # （上游 bias=0 → g=0 → 若直接乘 g 则输出全 0）。故必须改成上游写法。
         nn.init.zeros_(self.gamma.weight)
-        nn.init.constant_(self.gamma.bias, 1.0)
+        nn.init.zeros_(self.gamma.bias)
         nn.init.zeros_(self.beta.weight)
         nn.init.zeros_(self.beta.bias)
 
@@ -82,12 +92,10 @@ class AdaRMSNorm(nn.Module):
         xf = xf * self.weight
         if cond is not None:
             # cond: (b, cond_dim) → (b, 1, hidden) 广播到所有 token
-            g = self.gamma(cond.float())
-            b = self.beta(cond.float())
-            if g.dim() == 2:
-                g = g.unsqueeze(1)
-                b = b.unsqueeze(1)
-            xf = xf * g + b
+            g = self.gamma(cond.float()).unsqueeze(1)
+            b = self.beta(cond.float()).unsqueeze(1)
+            # 上游：(1 + gamma) * x + beta
+            xf = (1 + g) * xf + b
         return xf.to(dtype)
 
 
@@ -136,6 +144,56 @@ def create_sinusoidal_pos_embedding(
     scaling = 1.0 / period * 2 * math.pi
     sin_input = scaling[None, :] * time[:, None]
     return torch.cat([torch.sin(sin_input), torch.cos(sin_input)], dim=1)
+
+
+class MRotaryEmbedding(nn.Module):
+    """M-RoPE 的频率表，对应 Qwen-VL 系列的 `Qwen3VLTextRotaryEmbedding`。
+
+    【第六阶段审计 P19】与 1D RoPE 的区别：
+      - 位置 id 是 **3 通道**（temporal / height / width）：shape (3, B, L)
+      - 每个通道各自算一套 freqs -> (3, B, L, head_dim)
+      - 再按 `mrope_section` 沿 head_dim 切段，第 i 段取第 i%3 个通道
+    这让不同频段分别感知时间/行/列位置，是 Qwen-VL 理解图像 2D 结构的基础。
+    """
+
+    def __init__(self, head_dim: int, theta: float = 10000.0):
+        super().__init__()
+        self.head_dim = head_dim
+        inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
+
+    def forward(self, position_ids: torch.Tensor):
+        """position_ids: (3, B, L) → cos, sin: (3, B, L, head_dim)"""
+        c, b, l = position_ids.shape
+        assert c == 3, f"M-RoPE 需要 3 个位置通道，得到 {c}"
+        inv = self.inv_freq[None, None, :, None].float().expand(3, b, -1, 1)   # (3,B,d/2,1)
+        pos = position_ids[:, :, None, :].float()                              # (3,B,1,L)
+        freqs = (inv @ pos).transpose(2, 3)                                    # (3,B,L,d/2)
+        emb = torch.cat((freqs, freqs), dim=-1)                                # (3,B,L,d)
+        return emb.cos(), emb.sin()
+
+
+def apply_mrope(q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
+                mrope_section) -> tuple[torch.Tensor, torch.Tensor]:
+    """逐行对应 transformers 的 `apply_multimodal_rotary_pos_emb`。
+
+        mrope_section = list(section) * 2          # [2,3,3] -> [4,6,6]，和为 head_dim
+        cos = cat([chunk[i % 3] for i, chunk in enumerate(cos.split(mrope_section, -1))], -1)
+        q_embed = q * cos + rotate_half(q) * sin
+
+    q/k 形状：(B, H, L, D)；cos/sin 形状 (3, B, L, D)。
+    """
+    sec = list(mrope_section) * 2
+    assert sum(sec) == cos.shape[-1], f"mrope_section*2 之和 {sum(sec)} 应等于 head_dim {cos.shape[-1]}"
+    cos_cat = torch.cat([chunk[i % 3] for i, chunk in enumerate(cos.split(sec, dim=-1))], dim=-1)
+    sin_cat = torch.cat([chunk[i % 3] for i, chunk in enumerate(sin.split(sec, dim=-1))], dim=-1)
+    # cat 后 cos_cat 形状 (B,L,D)。本模型的 q 是 (B,L,H,D)（序列维在 dim=1），
+    # 因此扩成 (B,L,1,D) 才能在 H 维广播。
+    cos_u = cos_cat.unsqueeze(2).to(q.dtype)
+    sin_u = sin_cat.unsqueeze(2).to(q.dtype)
+    q_embed = (q * cos_u) + (rotate_half(q) * sin_u)
+    k_embed = (k * cos_u) + (rotate_half(k) * sin_u)
+    return q_embed, k_embed
 
 
 def apply_rope(x: torch.Tensor, positions: torch.Tensor, max_wavelength: float = 10_000.0) -> torch.Tensor:
@@ -487,7 +545,8 @@ class JointBlockV2(nn.Module):
             # 【第五阶段审计 P14】非 MoE 分支同样用 SwiGLU
             self.exp_ffn = SwiGLU(cfg.expert_hidden, cfg.expert_hidden * 2, bias=False)
 
-    def forward(self, vlm_x, exp_x, att_mask, position_ids, time_cond=None):
+    def forward(self, vlm_x, exp_x, att_mask, position_ids, time_cond=None,
+                rope_cos=None, rope_sin=None):
         cfg = self.cfg
         b, lv, _ = vlm_x.shape
         le = exp_x.shape[1]
@@ -508,8 +567,12 @@ class JointBlockV2(nn.Module):
         k = torch.cat([kv, ke], dim=1)
         v = torch.cat([vv, ve], dim=1)
 
-        q = apply_rope(q, position_ids)
-        k = apply_rope(k, position_ids)
+        if rope_cos is not None:
+            # 【第六阶段审计 P19】M-RoPE（3 通道位置编码）
+            q, k = apply_mrope(q, k, rope_cos, rope_sin, cfg.mrope_section)
+        else:
+            q = apply_rope(q, position_ids)
+            k = apply_rope(k, position_ids)
 
         q, k, v = (t.transpose(1, 2) for t in (q, k, v))
         att = F.scaled_dot_product_attention(
@@ -549,6 +612,9 @@ class TinyVLA2(nn.Module):
             self.exp_norm = AdaRMSNorm(cfg.expert_hidden, cfg.expert_hidden, cfg.rms_norm_eps)
         else:
             self.exp_norm = RMSNorm(cfg.expert_hidden, cfg.rms_norm_eps)
+
+        # 【第六阶段审计 P19】M-RoPE 频率表（3 通道）
+        self.mrope = MRotaryEmbedding(cfg.vlm_head_dim) if cfg.use_mrope else None
 
         self.state_proj = nn.Linear(cfg.max_state_dim, cfg.expert_hidden)
         self.action_in_proj = nn.Linear(cfg.max_action_dim, cfg.expert_hidden)
@@ -600,17 +666,73 @@ class TinyVLA2(nn.Module):
         att_masks[:, :2] = True
         return embs, pad_masks, att_masks, time_emb
 
+    def _build_mrope_position_ids(self, img_masks, prefix_pad, suffix_pad):
+        """构造 3D 位置 id（temporal/height/width），复刻上游
+        `build_prefix_position_ids`（Qwen3-VL `get_rope_index`）+ `_build_full_position_ids`。
+
+        上游语义（modeling_lingbot_vla_v2.py:741-750）：
+            valid_prefix_pos = prefix_position_ids.masked_fill(~prefix_pad_masks.unsqueeze(0), 0)
+            prefix_offsets   = valid_prefix_pos.amax(dim=(0, 2)) + 1
+            suffix_1d        = prefix_offsets[:, None] + cumsum(suffix_pad_masks) - 1
+            suffix_position_ids = suffix_1d.unsqueeze(0).expand(3, -1, -1)   # 3 通道相同
+
+        prefix 部分（get_rope_index 的视觉分支）：
+            每张图按 (t, h, w) 生成 llm_grid_t/h/w 网格坐标 + 当前起点 offset；
+            该图结束后 offset += max(llm_grid_t, llm_grid_h, llm_grid_w)；
+            图像之后的文本 token 用线性位置，3 通道相同。
+
+        教学版对应关系：单帧 -> t=0；spatial merge 后网格 8×8 -> h,w ∈ [0,8)；
+        每相机 max(1,8,8)=8。
+        """
+        cfg = self.cfg
+        b = img_masks.shape[0]
+        gh = gw = cfg.patches_per_side // cfg.spatial_merge      # 8
+        dev = prefix_pad.device
+
+        per_sample = []
+        for bi in range(b):
+            counter = 0
+            parts = []
+            for _cam in range(cfg.num_cameras):
+                # 单帧：t 恒 0；h/w 为 merge 后网格坐标
+                t_idx = torch.zeros(gh * gw, dtype=torch.long, device=dev)
+                h_idx = torch.arange(gh, device=dev).view(-1, 1).expand(gh, gw).reshape(-1)
+                w_idx = torch.arange(gw, device=dev).view(1, -1).expand(gh, gw).reshape(-1)
+                parts.append(torch.stack([t_idx + counter, h_idx + counter, w_idx + counter], 0))
+                counter += max(1, gh, gw)
+            # 文本：线性位置，3 通道相同
+            nt = cfg.tokenizer_max_length
+            tp = torch.arange(nt, dtype=torch.long, device=dev) + counter
+            parts.append(tp.unsqueeze(0).expand(3, -1))
+            per_sample.append(torch.cat(parts, dim=1))
+
+        prefix_pos = torch.stack(per_sample, 0).permute(1, 0, 2)      # (B,3,L) -> (3,B,L)
+
+        # suffix：接在 prefix 有效位置之后，3 通道相同（同上游）
+        valid = prefix_pos.masked_fill(~prefix_pad.unsqueeze(0), 0)
+        prefix_offsets = valid.amax(dim=2).amax(dim=0) + 1            # (B,)
+        suffix_1d = prefix_offsets[:, None] + torch.cumsum(suffix_pad.long(), dim=1) - 1
+        suffix_pos = suffix_1d.unsqueeze(0).expand(3, -1, -1)
+        return torch.cat([prefix_pos, suffix_pos], dim=-1)            # (3,B,315)
+
     def _joint_forward(self, prefix_embs, prefix_pad, prefix_att,
-                       suffix_embs, suffix_pad, suffix_att, time_emb):
+                       suffix_embs, suffix_pad, suffix_att, time_emb, img_masks=None):
         pad_masks = torch.cat([prefix_pad, suffix_pad], dim=1)
         att_masks = torch.cat([prefix_att, suffix_att], dim=1)
         att_2d = make_att_2d_masks(pad_masks, att_masks)
         position_ids = torch.cumsum(pad_masks.to(torch.int32), dim=1) - 1
 
+        # 【第六阶段审计 P19】M-RoPE：cos/sin 与层无关，只算一次
+        rope_cos = rope_sin = None
+        if self.mrope is not None:
+            full_pos = self._build_mrope_position_ids(img_masks, prefix_pad, suffix_pad)
+            rope_cos, rope_sin = self.mrope(full_pos)                 # (3,B,L,D)
+
         vlm_x, exp_x = prefix_embs, suffix_embs
         aux = prefix_embs.new_zeros(())
         for blk in self.blocks:
-            vlm_x, exp_x = blk(vlm_x, exp_x, att_2d, position_ids, time_emb)
+            vlm_x, exp_x = blk(vlm_x, exp_x, att_2d, position_ids, time_emb,
+                               rope_cos=rope_cos, rope_sin=rope_sin)
             aux = aux + getattr(blk, "_last_aux", aux)
         vlm_x = self.vlm_norm(vlm_x)
         exp_x = self.exp_norm(exp_x, time_emb)
@@ -631,7 +753,8 @@ class TinyVLA2(nn.Module):
 
         p_emb, p_pad, p_att = self.embed_prefix(images, img_masks, lang_tokens, lang_masks)
         s_emb, s_pad, s_att, t_emb = self.embed_suffix(state, x_t, time)
-        _, exp_out, aux = self._joint_forward(p_emb, p_pad, p_att, s_emb, s_pad, s_att, t_emb)
+        _, exp_out, aux = self._joint_forward(p_emb, p_pad, p_att, s_emb, s_pad, s_att,
+                                              t_emb, img_masks=img_masks)
 
         v_t = self.action_out_proj(exp_out[:, -cfg.chunk_size:])
         if loss_type == "l1":
@@ -654,7 +777,8 @@ class TinyVLA2(nn.Module):
         time = torch.ones(b, device=state.device, dtype=torch.float32)
         while time[0] >= -dt / 2:
             s_emb, s_pad, s_att, t_emb = self.embed_suffix(state, x_t, time)
-            _, exp_out, _ = self._joint_forward(p_emb, p_pad, p_att, s_emb, s_pad, s_att, t_emb)
+            _, exp_out, _ = self._joint_forward(p_emb, p_pad, p_att, s_emb, s_pad, s_att,
+                                                t_emb, img_masks=img_masks)
             v_t = self.action_out_proj(exp_out[:, -cfg.chunk_size:])
             x_t = x_t + dt * v_t
             time = time + dt
