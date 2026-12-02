@@ -52,11 +52,20 @@ class TinyVLA2Config:
     # 教学版保留 55 以对齐 shape，但 joint_mask 只点亮真实的 14 维。
     max_state_dim: int = 55
     max_action_dim: int = 55
-    padded_dim: int = 16      # arm(补到14) + effector(2)
-    real_action_dim: int = 14  # joint_mask 为 True 的数量
+    # 【第十阶段修复 P0-3】上游 v2 robotwin.yaml:15-18 的 joints 是**三段**：
+    #     arm.position:14 + end.position:14 + effector.position:2 = 30
+    # 而 end.position 在 norm_stats 里不存在（robotwin.json 只有 4 个 key），
+    # 上游 pad_and_concat 会为它生成 14 维全零占位 + mask False
+    # （实测：joint_mask True = [0..11, 28, 29]，effector 落在 [28:30]）。
+    # 之前教学版只声明 arm+effector（16 维），effector 落在 [14:16]，与上游布局不符。
+    padded_dim: int = 30      # arm(14) + end 占位(14) + effector(2)
+    real_action_dim: int = 14  # joint_mask 为 True 的数量（arm 12 + effector 2）
 
-    joint_max_dims: tuple = (("arm.position", 14), ("effector.position", 2))
-    joint_data_dims: tuple = (("arm.position", 12), ("effector.position", 2))
+    joint_max_dims: tuple = (("arm.position", 14), ("end.position", 14),
+                             ("effector.position", 2))
+    # end.position 没有真实数据 → data_dim=0，只占位、mask 全 False
+    joint_data_dims: tuple = (("arm.position", 12), ("end.position", 0),
+                              ("effector.position", 2))
 
     # ---------------- attention 头数（已由真实 config 确认） ----------------
     # 【第七阶段审计 P20】用 Qwen/Qwen3-VL-4B-Instruct/config.json 与

@@ -349,6 +349,10 @@ step 100/600  loss 0.8xxx  aux 0.00245  gn 1.2  lr 9.5e-04  1500ms
 **原写法**（错）：VLM 用 16 头、expert 用 32 头，然后把 VLM 侧**再线性投影到
 32 头空间**，使两路能 `cat`。**这是教学版自己发明的层，原版没有。**
 
+> 【第十阶段更新】已由 `evidence/Qwen3-VL-4B-Instruct_config.json` 确认：
+> Qwen3-VL-4B 的 `num_attention_heads=32`，与 expert 的 32 **天然相等**，
+> 无需任何投影。下文「证据不足」的历史表述保留作为审计记录。
+
 **为什么错**：上游 `modeling_lingbot_vla_v2.py:331-355`：
 
 ```python
@@ -364,7 +368,7 @@ query_states = torch.cat(query_states, dim=1)      # dim=1 是序列维
 ```
 
 上游配置写 `action_num_attention_heads: 32`，而 Qwen3-VL-4B 的原生头数
-在仓库里**无法确认**（缺 model config 实文件）→ **证据不足**。
+~~在仓库里无法确认 → 证据不足~~ **（第十阶段已由真实 config 确认 = 32）**。
 无论真相如何，教学版原来的做法都不对：
 - 若两边本来就相等 → 那个投影层是凭空增加的，改变了注意力几何
 - 若确实不等 → 上游必有对齐机制，教学版没复现
@@ -376,7 +380,7 @@ assert self.vlm_num_heads == self.action_num_attention_heads, (
     "无法按上游方式在序列维拼接 q/k/v")
 ```
 
-32 头作为**待证实的上游取值**保留在文档里，不给默认值。
+~~32 头作为待证实的上游取值~~ **（第十阶段已确认，现为默认值 32）**。
 
 ### P5：joint_mask 2D vs 原版 3D
 
@@ -459,9 +463,9 @@ python -m tinyvla2.mechanism_check
 
 | 项 | 状态 | 原因 |
 |---|---|---|
-| Qwen3-VL-4B 真实头数 | **证据不足** | 缺 model config 实文件 |
-| v2 推理 KV cache | **未实现** | 上游 `flex_cached` 依赖外部 kernel，本机无法验证等价性 |
-| 论文中 MoE/AdaRMSNorm 公式 | **证据不足** | 未逐页核对 PDF |
+| Qwen3-VL-4B 真实头数 | ✅ **已确认 = 32** | 第十阶段：`evidence/Qwen3-VL-4B-Instruct_config.json` |
+| v2 推理 KV cache | ✅ **已实现** | 第七阶段补齐；与全量前向数值等价 `7e-07` |
+| 论文中 MoE/AdaRMSNorm 公式 | 已按源码核对 | 源码级对照完成；论文表述未逐页核对 |
 
 v1 教学版**已经实现**了 KV cache（见 v1 README 8.6 节，等价性 2.24e-07、
 加速 2.2-2.7x），v2 因依赖外部 kernel 暂未实现，这是两版的差异之一。
@@ -543,10 +547,9 @@ suffix 首 token: [96,96,96]      ← 文本末 95 + 1
 ✓ 3 通道相同 vs 不同 → 编码不同（1.9900，证明真 M-RoPE 非 1D）
 ```
 
-> ⚠️ **证据不足**：`mrope_section` 的确切值需 `transformers==4.57.3` 的
-> `qwen3_vl` 源码确认（本机 4.51.3 无此模块）。已保留 Qwen2.5-VL 公开的
-> `16:24:24` 比例并按本版 `head_dim/2=8` 缩放为 `(2,3,3)`，设为可配置项。
-> **机制已忠实实现，频段参数待确认。**
+> ✅ **第十阶段已确认**（`evidence/Qwen3-VL-4B-Instruct_config.json`）：
+> `mrope_section = [24,20,20]`、`rope_theta = 5000000`、`mrope_interleaved = true`。
+> 教学版按 `head_dim/2=16` 等比缩放为 `(6,5,5)`，公式与上游逐位一致（`max|diff|=0`）。
 
 ### P18：AdaRMSNorm 初始化与公式写法
 
@@ -724,6 +727,69 @@ x = self.norm(x).view(-1, hidden_size)         # 先按 patch norm，再拼接
 | `verify_dims` | 归一化 clamp 从「只 print」改为**硬断言**；新增 q_norm/k_norm 存在性、merger LN 维度、boundary token 数 |
 | `regression` | KV cache 增加**cache vs 全量重算**数值对照（原仅测确定性） |
 | `moe_check` | 移除恒零占位表达式 |
+
+---
+
+## 6.99 第十阶段修复：30 维布局、effector 通道、图像归一化
+
+### P0-1：补齐 `end.position` 占位，padded 布局 16 → **30**
+
+上游 v2 `robotwin.yaml:15-18` 的 joints 是**三段**：
+```
+arm.position:14 + end.position:14 + effector.position:2 = 30
+```
+`end.position` 在 `norm_stats` 里不存在，上游 `pad_and_concat` 为它生成
+14 维全零占位 + mask False。实测上游输出：
+
+```
+joint_mask True = [0..11, 28, 29]
+state[28:30] = [1,1]，state shape (30,)，action shape (50,30)
+```
+
+教学版之前只声明 arm+effector（16 维），effector 落在 `[14:16]`。现已改为：
+
+| 项 | 修复前 | 修复后（= 上游） |
+|---|---|---|
+| `padded_dim` | 16 | **30** |
+| effector 位置 | `[14:16]` | **`[28:30]`** |
+| `joint_mask` True | `[0..11,14,15]` | **`[0..11,28,29]`** |
+
+### P0-2：修复 effector 通道断裂
+
+与 v1 第八阶段同类 bug —— v2 **从未同步修复**。
+`compute_norm_stats` 与 `__getitem__` 都从 `[12:14]`（arm padding，恒 0）取 effector，
+导致真实夹爪值被丢弃、通道退化成常数 −1，而 `joint_mask` 又把它计入 loss。
+
+实测（修复前）：`state[14:16] = [-1,-1]`、`action[:,14:16] std = 0.0`。
+修复后：真实夹爪落在 `[28:30]`，`std ≈ 0.28`。
+`regression.py` 已补 4 条断言（effector 数值变化、end 占位全零、mask 布局）。
+
+### P1：图像 rescale / normalize
+
+Qwen3-VL-4B 的 `preprocessor_config.json` 是 `image_mean=[0.5,0.5,0.5]`、
+`image_std=[0.5,0.5,0.5]`，即 `(x-0.5)/0.5 = 2x-1`。
+教学版之前不做归一化，现已补齐（patch 范围从 `[0,1]` 变为 `[-1,1]`）。
+
+### P1：MoE 辅助损失跨层 sum → **mean**
+
+上游 `modeling_lingbot_vla_v2.py:1082/1107` 都是 `torch.stack(...).mean()`，
+教学版之前是累加，2 层时约 2 倍、36 层时会放大 36 倍。已改为跨层取均值。
+
+### P1：tokenizer 确定性 + ChatML 模板
+
+- 用 `zlib.crc32` 替换 Python `hash()`（后者受 `PYTHONHASHSEED` 影响，跨进程不稳定）
+- prompt 模板改为 Qwen3 ChatML：`<|im_start|>user\n{text}<|im_end|>\n`
+  （上游 v2 默认 `use_qwen3_chat_template=True`；v1 才是 `<bos>...`）
+
+### P2：自检补强
+
+| 新增断言 | 作用 |
+|---|---|
+| boundary token == `lang_embed(vision_start/end_id)` | 之前只查数量，变异测试可绕过 |
+| M-RoPE 只影响 stride-3 位置 | 之前无法区分 chunked / interleaved |
+| Muon 更新方向接近 Nesterov 组合 | 之前 `nesterov_off` 变异全部通过 |
+| 末层 VLM 梯度集合精确匹配 | 之前用 `len>0` 凑数 |
+| 归一化 clamp 硬断言 | 之前只 print |
 
 ---
 

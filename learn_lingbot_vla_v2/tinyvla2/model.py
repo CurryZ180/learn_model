@@ -874,11 +874,16 @@ class TinyVLA2(nn.Module):
             rope_cos, rope_sin = self.mrope(full_pos, self.cfg.mrope_section)   # (B,L,D)
 
         vlm_x, exp_x = prefix_embs, suffix_embs
-        aux = prefix_embs.new_zeros(())
+        # 【第十阶段修复 P1-3】上游辅助损失是**跨层取均值**，不是求和：
+        #   modeling_lingbot_vla_v2.py:1082  torch.stack(router_z_layer_losses).mean()
+        #   modeling_lingbot_vla_v2.py:1107  torch.stack(seqwise_layer_losses).mean()
+        # 教学版之前用 `aux = aux + ...`（sum），2 层时约 2 倍、36 层时会放大 36 倍。
+        layer_aux = []
         for blk in self.blocks:
             vlm_x, exp_x, _ = blk(vlm_x, exp_x, att_2d, position_ids, time_emb,
                                   rope_cos=rope_cos, rope_sin=rope_sin)
-            aux = aux + getattr(blk, "_last_aux", aux)
+            layer_aux.append(getattr(blk, "_last_aux", vlm_x.new_zeros(())))
+        aux = torch.stack(layer_aux).mean() if layer_aux else prefix_embs.new_zeros(())
         vlm_x = self.vlm_norm(vlm_x)
         exp_x = self.exp_norm(exp_x, time_emb)
         return vlm_x, exp_x, aux
@@ -958,12 +963,10 @@ class TinyVLA2(nn.Module):
             rope_cos, rope_sin = self.mrope(suffix_pos, cfg.mrope_section)
 
         exp_x = suffix_embs
-        aux = exp_x.new_zeros(())
         for blk, kv in zip(self.blocks, cache):
             _, exp_x, _ = blk(None, exp_x, full_att_2d, position_ids, time_emb,
                               rope_cos=rope_cos, rope_sin=rope_sin,
                               past_kv=kv, use_cache=True, fill_kv_cache=False)
-            aux = aux + getattr(blk, "_last_aux", aux)
         exp_x = self.exp_norm(exp_x, time_emb)
         return self.action_out_proj(exp_x[:, -cfg.chunk_size:])
 

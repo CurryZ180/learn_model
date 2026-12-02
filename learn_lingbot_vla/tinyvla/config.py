@@ -21,8 +21,8 @@
 | 视觉 token | 256 patch → 64/相机 | 224/14=16, 16²=256, 256/4=64 |
 | 语言长度 | 72 | `tokenizer_max_length` |
 | chunk_size | 50 | `chunk_size` 默认 50 |
-| max_state_dim | 32 | `max_state_dim` 默认 32 |
-| max_action_dim | 32 | `max_action_dim` 默认 32 |
+| max_state_dim | 75 | `robotwin_load20000h.yaml:33`（非 argument 默认值 32） |
+| max_action_dim | 75 | `robotwin_load20000h.yaml:32`（非 argument 默认值 32） |
 | 关节声明维度 | arm.position:14, effector.position:2 | `configs/vla/robotwin_load20000h.yaml` joints |
 | 数据实际维度 | arm 12, effector 2 | `assets/norm_stats/robotwin_50.json` |
 | 拼接后向量长度 | 16 | `pad_and_concat`: arm 补到 14 + effector 2 = 14+2 |
@@ -47,9 +47,14 @@ class TinyVLAConfig:
     num_cameras: int = 3
     tokenizer_max_length: int = 72
     chunk_size: int = 50          # n_action_steps
-    max_state_dim: int = 32
-    max_action_dim: int = 32
-    # 拼接后的向量长度 = arm(补到14) + effector(2) = 16
+    # 【第十阶段修复 P0-1】之前写 32，那是 arguments.py 的 **argument 默认值**；
+    # 而 robotwin 实际使用的 configs/vla/robotwin_load20000h.yaml:32-33 覆盖为 **75**，
+    # Training_Config.md:37-38/111-112 也写 75，全部 4 个 v1 配置都是 75。
+    # models/auto.py:94-96 把 yaml 的值赋给 config，modeling_lingbot_vla.py:1472/1475
+    # 用它构造 state_proj / action_out_proj。故上游实际是 75 维。
+    max_state_dim: int = 75
+    max_action_dim: int = 75
+    # 拼接后的向量长度 = arm(补到14) + effector(2) = 16（再 pad 到 max_action_dim=75）
     # 注意区分两件事：
     #   padded_dim = 16  → state/actions 张量的前 16 维是"有内容的"（含 pad 零）
     #   real_dim   = 14  → joint_mask 为 True 的维度数（真正参与 loss 的）

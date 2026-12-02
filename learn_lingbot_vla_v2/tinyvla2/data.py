@@ -32,6 +32,8 @@
 
 from __future__ import annotations
 
+import zlib
+
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -94,6 +96,11 @@ class NormalizerV2:
         if t == "std":
             return value / (np.asarray(s["std"]) + 1e-6)
         if t == "sincos":
+            # 【第十阶段修复 P2】上游 transform.py 明确限制 sincos 只能用于 state：
+            #   if not key.startswith("observation.state."): raise ValueError(...)
+            # 角度转 cos/sin 是为了避免 ±π 处不连续，只对 state 有意义。
+            if not key.startswith("observation.state."):
+                raise ValueError(f"sincos 只能用于 observation.state.*，得到 {key}")
             return np.concatenate([np.cos(value), np.sin(value)], axis=-1)
         return value
 
@@ -119,9 +126,43 @@ class NormalizerV2:
             return (value + 1) / 2.0 * (hi - lo + 1e-6) + lo
         elif t == "std":
             return value * (np.asarray(s["std"]) + 1e-6)
+        elif t == "sincos":
+            # 【第十阶段修复 P2】逆变换：cos/sin -> 角度
+            # 上游 transform.py:172-183 用 atan2(sin, cos) 还原，并检查偶数维。
+            if value.shape[-1] % 2 != 0:
+                raise ValueError(f"sincos 维度必须为偶数，得到 {value.shape[-1]}")
+            half = value.shape[-1] // 2
+            cos, sin = value[..., :half], value[..., half:]
+            return np.arctan2(sin, cos)
         else:
             return value
         return ((value + 1.0) / 2.0) * (hi - lo + 1e-6) + lo
+
+
+def _hist_quantile(x: np.ndarray, q: float, num_bins: int = 5000) -> list:
+    """直方图分位数，逐行对应上游 `lingbotvla/utils/normalize.py:139-150`。
+
+    【第十阶段修复 P2】上游不是用 `np.quantile` 的精确分位数，而是：
+        1) 每维在 [min-1e-10, max+1e-10] 上建 5000 个 bin
+        2) 统计直方图，cumsum
+        3) searchsorted(cumsum, q*N) 取 bin 左边界
+    教学版之前用精确分位数，数值略有偏差。这里改为与上游同一算法。
+    """
+    x = np.asarray(x)
+    if x.ndim == 1:
+        x = x[:, None]
+    n, d = x.shape
+    lo = x.min(axis=0) - 1e-10
+    hi = x.max(axis=0) + 1e-10
+    out = []
+    for i in range(d):
+        edges = np.linspace(lo[i], hi[i], num_bins + 1)
+        hist, _ = np.histogram(x[:, i], bins=edges)
+        cumsum = np.cumsum(hist)
+        idx = int(np.searchsorted(cumsum, q * n))
+        idx = min(idx, num_bins)
+        out.append(float(edges[idx]))
+    return out
 
 
 def compute_norm_stats(actions: np.ndarray, states: np.ndarray) -> dict:
@@ -129,15 +170,15 @@ def compute_norm_stats(actions: np.ndarray, states: np.ndarray) -> dict:
     def _stats(x):
         return {
             "mean": x.mean(0).tolist(), "std": x.std(0).tolist(),
-            "q01": np.quantile(x, .01, 0).tolist(), "q99": np.quantile(x, .99, 0).tolist(),
-            "q02": np.quantile(x, .02, 0).tolist(), "q98": np.quantile(x, .98, 0).tolist(),
+            "q01": _hist_quantile(x, .01), "q99": _hist_quantile(x, .99),
+            "q02": _hist_quantile(x, .02), "q98": _hist_quantile(x, .98),
             "min": x.min(0).tolist(), "max": x.max(0).tolist(),
         }
     return {
         "action.arm.position": _stats(actions[:, :12]),
-        "action.effector.position": _stats(actions[:, 12:14]),
+        "action.effector.position": _stats(actions[:, 28:30]),
         "observation.state.arm.position": _stats(states[:, :12]),
-        "observation.state.effector.position": _stats(states[:, 12:14]),
+        "observation.state.effector.position": _stats(states[:, 28:30]),
     }
 
 
@@ -193,6 +234,21 @@ def to_patch_sequence(img: torch.Tensor, cfg: TinyVLA2Config) -> torch.Tensor:
     return patches
 
 
+# 【第十阶段修复 P1-1】Qwen3-VL-4B 的 preprocessor_config.json：
+#       image_mean = [0.5, 0.5, 0.5]
+#       image_std  = [0.5, 0.5, 0.5]
+# 即 (x-0.5)/0.5 = 2x-1，把 [0,1] 映射到 [-1,1]。
+# 上游流程：uint8 -> do_rescale(÷255) -> do_normalize；教学版输入已是 [0,1]，只需后者。
+IMAGE_MEAN = (0.5, 0.5, 0.5)
+IMAGE_STD = (0.5, 0.5, 0.5)
+
+
+def normalize_image(img: torch.Tensor, mean=IMAGE_MEAN, std=IMAGE_STD) -> torch.Tensor:
+    m = torch.tensor(mean, dtype=img.dtype).view(3, 1, 1)
+    s = torch.tensor(std, dtype=img.dtype).view(3, 1, 1)
+    return (img - m) / s
+
+
 def prepare_images(images: list, cfg: TinyVLA2Config):
     out, masks = [], []
     for img in images:
@@ -200,7 +256,10 @@ def prepare_images(images: list, cfg: TinyVLA2Config):
             out.append(torch.zeros(cfg.num_patches, cfg.patch_flat_dim))
             masks.append(False)
         else:
-            out.append(to_patch_sequence(resize_with_pad(img, cfg.image_size, cfg.image_size), cfg))
+            resized = resize_with_pad(img, cfg.image_size, cfg.image_size)
+            # 【P1-1】补齐上游 image_processor 的 do_normalize（含 pad 像素）
+            resized = normalize_image(resized)
+            out.append(to_patch_sequence(resized, cfg))
             masks.append(True)
     return torch.stack(out, 0), torch.tensor(masks, dtype=torch.bool)
 
@@ -208,10 +267,25 @@ def prepare_images(images: list, cfg: TinyVLA2Config):
 # ==========================================================================
 # 3) 分词器
 # ==========================================================================
+def _det_hash(text: str) -> int:
+    """确定性字符哈希（【第十阶段修复 P1-2】）。用 zlib.crc32 保证跨进程稳定。"""
+    return zlib.crc32(text.encode("utf-8"))
+
+
 class SimpleTokenizer:
-    """确定性字符级分词器，输出形状与上游 BPE 一致（72 维）。"""
+    """确定性字符级分词器，输出形状与上游 BPE 一致（72 维）。
+
+    【第十阶段修复 P2-2】prompt 模板改为 Qwen3 ChatML。
+    上游 v2 默认 `use_qwen3_chat_template=True`
+    （configuration_lingbot_vla.py:189），transform.py:454-462 走
+    `apply_chat_template([{"role":"user","content":p}], add_generation_prompt=False)`，
+    即 `<|im_start|>user\n{text}<|im_end|>\n`。
+    v1 才是 PaliGemma 风格 `<bos>{text}\n`。教学版之前两版都用 v1 模板。
+    """
 
     BOS = 1
+    # v2 的模板（Qwen3 ChatML）
+    TEMPLATE = "<|im_start|>user\n{text}<|im_end|>\n"
 
     def __init__(self, vocab_size: int, max_length: int = 72):
         self.vocab_size, self.max_length = vocab_size, max_length
@@ -220,11 +294,10 @@ class SimpleTokenizer:
         ids = torch.zeros(len(prompts), self.max_length, dtype=torch.long)
         masks = torch.zeros(len(prompts), self.max_length, dtype=torch.bool)
         for i, p in enumerate(prompts):
-            text = p if p.startswith("<bos>") else f"<bos>{p}"
-            text = text if text.endswith("\n") else f"{text}\n"
+            text = self.TEMPLATE.format(text=p)
             # 【第九阶段修复 P9-1】最后 2 个 id 保留给 vision_start/end boundary token，
             # 普通字符映射到 [2, vocab-2)，避免与 boundary 语义冲突。
-            toks = [self.BOS] + [(hash(c) % (self.vocab_size - 4)) + 2 for c in text[5:]]
+            toks = [self.BOS] + [(_det_hash(c) % (self.vocab_size - 4)) + 2 for c in text]
             toks = toks[: self.max_length]
             ids[i, :len(toks)] = torch.tensor(toks, dtype=torch.long)
             masks[i, :len(toks)] = True
@@ -239,6 +312,8 @@ class SynthEpisode:
     state: np.ndarray
     actions: np.ndarray
     task: str
+    # 【第十阶段修复 P2-7】视觉线索：独立于 state 的小量，使图像真正携带额外信息
+    visual_cue: np.ndarray | None = None
 
 
 class SyntheticVLADatasetV2(Dataset):
@@ -278,20 +353,30 @@ class SyntheticVLADatasetV2(Dataset):
         cfg = self.cfg
         rng = np.random.default_rng(1000 + idx)
 
+        # 【第十阶段修复 P0-3】按上游 v2 的 30 维布局构造：
+        #   [0:12] arm 真实 / [12:14] arm padding / [14:28] end 占位 / [28:30] effector
         state = rng.uniform(-1, 1, size=cfg.padded_dim).astype(np.float32)
         state[12:14] = 0.0                                    # arm 的 padding 位
-        state[14:16] = rng.uniform(0, 1, size=2).astype(np.float32)
+        state[14:28] = 0.0                                    # end.position 占位（上游全零）
+        state[28:30] = rng.uniform(0, 1, size=2).astype(np.float32)
 
         delta = 0.35 * np.sin(state * 2.0) + 0.15 * np.cos(state * 3.0)
         delta[12:14] = 0.0
-        delta[14:16] = 0.3 * (1.0 - state[14:16])
+        delta[14:28] = 0.0                                     # end 占位不产生运动
+        delta[28:30] = 0.3 * (1.0 - state[28:30])
+
+        # 【P2-7】视觉线索：独立随机量，给 delta 加小修正（state 仍占主导）
+        visual_cue = rng.uniform(-1, 1, size=4).astype(np.float32)
+        delta[:4] += 0.08 * visual_cue
 
         t = np.linspace(0, 1, cfg.chunk_size, dtype=np.float32)[:, None]
         actions = (state[None, :] + t * delta[None, :]).astype(np.float32)
         return SynthEpisode(state=state, actions=actions,
-                            task="pick up the object and place it in the box")
+                            task="pick up the object and place it in the box",
+                            visual_cue=visual_cue)
 
-    def _make_images(self, state: np.ndarray) -> list:
+    def _make_images(self, state: np.ndarray, visual_cue=None) -> list:
+        """【P2-7】除 state 决定的斑块位置外，把视觉线索编码进斑块亮度。"""
         cfg = self.cfg
         imgs = []
         for cam in range(cfg.num_cameras):
@@ -301,7 +386,8 @@ class SyntheticVLADatasetV2(Dataset):
                 indexing="ij")
             cx = float(state[cam * 2] * 0.35 + 0.5)
             cy = float(state[cam * 2 + 1] * 0.35 + 0.5)
-            base[0] = torch.exp(-(((xx - cx) ** 2 + (yy - cy) ** 2) / 0.01))
+            cue = 0.0 if visual_cue is None else float(visual_cue[cam % len(visual_cue)])
+            base[0] = torch.exp(-(((xx - cx) ** 2 + (yy - cy) ** 2) / 0.01)) * (1.0 + 0.25 * cue)
             base[1] = yy * 0.3
             base[2] = xx * 0.3
             imgs.append(base)
@@ -317,14 +403,19 @@ class SyntheticVLADatasetV2(Dataset):
         ep = self._episodes[idx]
 
         # ---- 逐关节归一化 → 按 joint_max_dim 补齐 → 拼接 ----
+        # 【第十阶段修复 P0-2/P0-3】严格按上游 pad_and_concat 的拼接顺序：
+        #   arm(12 真实 + 2 pad) | end 占位(14 全零) | effector(2 真实) = 30
+        # 注意 effector 真实数据在 ep 的 [28:30]，不是 [12:14]（那是 arm 的 pad）。
         a_arm = self.normalizer.normalize(ep.actions[:, :12], "action.arm.position")
-        a_eff = self.normalizer.normalize(ep.actions[:, 12:14], "action.effector.position")
+        a_eff = self.normalizer.normalize(ep.actions[:, 28:30], "action.effector.position")
         actions = np.concatenate(
-            [a_arm, np.zeros((cfg.chunk_size, 2), np.float32), a_eff], 1)      # (50,16)
+            [a_arm, np.zeros((cfg.chunk_size, 2), np.float32),
+             np.zeros((cfg.chunk_size, 14), np.float32), a_eff], 1)            # (50,30)
 
         s_arm = self.normalizer.normalize(ep.state[:12], "observation.state.arm.position")
-        s_eff = self.normalizer.normalize(ep.state[12:14], "observation.state.effector.position")
-        state = np.concatenate([s_arm, np.zeros(2, np.float32), s_eff], 0)     # (16,)
+        s_eff = self.normalizer.normalize(ep.state[28:30], "observation.state.effector.position")
+        state = np.concatenate(
+            [s_arm, np.zeros(2, np.float32), np.zeros(14, np.float32), s_eff], 0)  # (30,)
 
         # ---- 补到 max_state_dim / max_action_dim = 55 ----
         state_pad = np.zeros(cfg.max_state_dim, np.float32)

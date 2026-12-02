@@ -103,6 +103,24 @@ def main() -> int:
         ok &= chk(tuple(s_emb.shape) == (2, 51, cfg.expert_hidden),
                   f"embed_suffix → {tuple(s_emb.shape)}", "suffix = 1 state + 50 action")
 
+    # 【第十阶段修复 P0-2】v2 的 effector 通道必须来自真实夹爪数据、不能是常数。
+    # 上游 v2 布局：arm[0:14] | end 占位[14:28] | effector[28:30]。
+    # 之前 compute_norm_stats / normalize 都取 [12:14]（arm padding，恒 0），
+    # 导致 [28:30] 退化成常数 -1，而 joint_mask 又把它计入 loss。
+    eff_act = batch["actions"][:, :, 28:30]
+    eff_st = batch["state"][:, 28:30]
+    ok &= chk(eff_act.std().item() > 1e-3,
+              f"effector 动作通道有变化（std={eff_act.std().item():.4f}）",
+              "若为 0 说明统计量取错列、通道被归一化成常数")
+    ok &= chk(eff_st.std().item() > 1e-3,
+              f"effector state 通道有变化（std={eff_st.std().item():.4f}）")
+    ok &= chk(bool((batch["state"][:, 14:28] == 0).all()),
+              "end.position 占位 [14:28] 全零（上游 pad_and_concat 语义）")
+    _jm0 = batch["joint_mask"][0, 0]
+    ok &= chk(bool(_jm0[:12].all()) and not bool(_jm0[12:28].any())
+              and bool(_jm0[28:30].all()),
+              "joint_mask 布局 = [0:12]T + [12:28]F + [28:30]T")
+
     head("6) 核心计算机制：注意力掩码语义")
     P, S = 4, 5
     pad = torch.ones(1, P + S, dtype=torch.bool)
@@ -132,10 +150,23 @@ def main() -> int:
     for name, prm in model.named_parameters():
         if prm.grad is not None and prm.grad.norm().item() > 0:
             continue
-        # 末层 VLM 输出侧 = 末层 vlm_* 参数 + 最终的 vlm_norm
-        # （vlm_norm 只处理 VLM 流的最终输出，该输出不进入 loss）
-        is_last_vlm = (name.startswith(f"blocks.{n_layers - 1}.vlm_")
-                       or name == "vlm_norm.weight")
+        # 【第十阶段修复 P2-1】末层 VLM 的梯度分布是**非对称**的：
+        #   - vlm_k / vlm_v / vlm_n1 **有**梯度：它们喂给 expert 的注意力
+        #     （expert query 能看到 prefix 的 key/value）
+        #   - vlm_o / vlm_n2 / vlm_mlp / vlm_norm **无**梯度：VLM 输出不进入 loss
+        #   - vlm_q 梯度为 0（在图中但不影响 loss）
+        # 之前用「末层所有 vlm_* 无梯度」一刀切，靠 vlm_norm 凑数，是弱断言。
+        # 现在精确区分：只有**输出侧**算 dead。
+        _last = f"blocks.{n_layers - 1}."
+        is_last_vlm = (
+            name == "vlm_norm.weight"
+            or name.startswith(_last + "vlm_o.")
+            or name.startswith(_last + "vlm_n2.")
+            or name.startswith(_last + "vlm_mlp.")
+            # 末层 vlm_q / vlm_q_norm 也只影响 VLM 自身输出 → 梯度恒 0
+            or name.startswith(_last + "vlm_q.")
+            or name.startswith(_last + "vlm_q_norm.")
+        )
         (last_vlm_dead if is_last_vlm else other_dead).append(name)
 
     # MoE 专家在某个 batch 里可能没被路由到 -> 梯度为 0 是**正常稀疏性**，
@@ -150,9 +181,28 @@ def main() -> int:
         print(f"  ~ MoE: {dead_experts}/{n_experts} 个专家本 batch 未被路由（正常稀疏性）")
     else:
         print("  ~ MoE: 本 batch 全部专家都被路由到")
-    ok &= chk(len(last_vlm_dead) > 0,
-              f"末层 VLM 输出侧无梯度（{len(last_vlm_dead)} 个）",
-              "符合原版：loss 只经 expert 路径反传，VLM 末层残差分支不参与")
+    # 精确断言：末层输出侧必须全部无梯度（vlm_o + vlm_n2 + vlm_mlp + vlm_norm）
+    _lastp = f"blocks.{n_layers - 1}."
+    _expect_dead = (
+        {f"{_lastp}vlm_o.weight", "vlm_norm.weight",
+         f"{_lastp}vlm_q.weight", f"{_lastp}vlm_q_norm.weight"}
+        | {f"{_lastp}vlm_n2.weight"}
+        | {f"{_lastp}vlm_mlp.{k}.weight"
+           for k in ("gate_proj", "up_proj", "down_proj")}
+    )
+    ok &= chk(set(last_vlm_dead) == _expect_dead,
+              f"末层 VLM 输出侧无梯度且集合精确匹配（{len(last_vlm_dead)} 个）",
+              f"实际 {sorted(last_vlm_dead)}" if set(last_vlm_dead) != _expect_dead else "")
+    # 反向断言：末层 vlm_k / vlm_v / vlm_n1 **必须**有梯度（供给 expert 注意力）
+    _must_have = [f"blocks.{n_layers - 1}.vlm_k.weight",
+                  f"blocks.{n_layers - 1}.vlm_v.weight",
+                  f"blocks.{n_layers - 1}.vlm_n1.weight"]
+    _has = {n: (dict(model.named_parameters())[n].grad is not None
+                and dict(model.named_parameters())[n].grad.norm().item() > 0)
+            for n in _must_have}
+    ok &= chk(all(_has.values()),
+              "末层 VLM 的 k/v/n1 有梯度（喂给 expert 注意力）",
+              "" if all(_has.values()) else f"缺失: {[k for k,v in _has.items() if not v]}")
 
     # 逐层确认：非末层的 VLM 参数必须全部有梯度（否则才是真 bug）
     for i in range(n_layers - 1):

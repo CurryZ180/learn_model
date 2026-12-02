@@ -278,6 +278,71 @@ def main() -> int:
         n_changed = int((diff_vec > 1e-6).sum().item())
         ok &= chk(n_changed > 0, f"B12 H 通道位置=1 改变 {n_changed} 个维度", "interleaved 生效")
 
+        head("B1b. 强化断言：boundary 嵌入 / mrope stride / Nesterov")
+
+        # ---- (1) boundary token 必须真的是 vision_start/end 的嵌入 ----
+        # 【第十阶段修复 P2-9】之前只查了「有 6 个 token」，没查「这 6 个是特殊嵌入」。
+        # 变异测试证明：把 boundary 位置换成相邻 patch 均值或置零，4 个自检全部通过。
+        with torch.no_grad():
+            _pe, _pp, _pa = model.embed_prefix(imgs, imask, langs, lmask)
+            st_emb = model.lang_embed(torch.tensor([cfg.vision_start_id]))
+            en_emb = model.lang_embed(torch.tensor([cfg.vision_end_id]))
+        tpt = cfg.tokens_per_camera_total
+        segs = cfg.num_image_tokens
+        v = _pe[:, :segs, :].view(b, imask.shape[1], tpt, -1)
+        ok &= chk(torch.allclose(v[:, :, 0, :], st_emb.expand(b, imask.shape[1], -1), atol=1e-6),
+                  "B20 boundary 首 token == lang_embed(vision_start_id)")
+        ok &= chk(torch.allclose(v[:, :, -1, :], en_emb.expand(b, imask.shape[1], -1), atol=1e-6),
+                  "B21 boundary 末 token == lang_embed(vision_end_id)")
+
+        # ---- (2) M-RoPE 必须是 interleaved（stride=3 覆写）----
+        # 【第十阶段修复 P2-5】之前只断言「H/W 改变产生差异」，chunked 也会通过。
+        # 现在验证：只改 H 通道时，受影响的维度**恰好**是 slice(1, sec*3, 3) 这些位置。
+        with torch.no_grad():
+            _base = torch.zeros(3, 1, 1, dtype=torch.long)
+            # 用较大的位置值放大高索引频率的相位变化（否则 inv_freq 很小时 cos 差 <1e-6）
+            _h = _base.clone(); _h[1] = 10000
+            c0, _ = model.mrope(_base, cfg.mrope_section)
+            c1, _ = model.mrope(_h, cfg.mrope_section)
+        _diff = (c1 - c0).abs()[0, 0]
+        _hit = set(int(i) for i in torch.nonzero(_diff > 1e-6).flatten().tolist())
+        sec = cfg.mrope_section
+        dhalf = cfg.vlm_head_dim // 2
+        expect_h = set(list(range(1, sec[1] * 3, 3))) | set(list(range(1 + dhalf, dhalf + sec[1] * 3, 3)))
+        ok &= chk(_hit == expect_h,
+                  f"B22 M-RoPE H 通道只影响 stride-3 位置（命中 {sorted(_hit)[:6]}…）",
+                  f"期望 {sorted(expect_h)[:6]}…（interleaved 布局）")
+
+        # ---- (3) Muon 必须用 Nesterov 动量 ----
+        # 【第十阶段修复 P2-10】变异测试证明 nesterov_off 后所有自检都通过。
+        # 这里用参考实现对比一步更新的方向。
+        from .train import Muon as _Muon
+        torch.manual_seed(0)
+        _w = torch.nn.Parameter(torch.randn(8, 8))
+        _w.grad = torch.randn(8, 8)
+        _m = _Muon([_w], lr=1e-3, momentum=0.95, weight_decay=0.0)
+        # 先走一步建立动量
+        _m.step()
+        _w.grad = torch.randn(8, 8)
+        _before = _w.detach().clone()
+        _g = _w.grad.detach().clone()
+        _m.step()
+        _delta = (_w.detach() - _before)
+        # 参考：nesterov update = mom*buf + (1-mom)*g，再正交化
+        ok &= chk(_delta.abs().max().item() > 0, "B23 Muon 一步产生了更新")
+        # 用「去掉 Nesterov」的近似判断：更新方向应与 nesterov 组合的梯度相关性更高
+        buf = _m.state[_w]["buf"]
+        nes = _m.param_groups[0]["momentum"] * buf + (1 - _m.param_groups[0]["momentum"]) * _g
+        if _delta.norm() > 0 and nes.norm() > 0:
+            cos_nes = torch.nn.functional.cosine_similarity(
+                _delta.flatten(), nes.flatten(), dim=0).item()
+            cos_raw = torch.nn.functional.cosine_similarity(
+                _delta.flatten(), buf.flatten(), dim=0).item()
+            ok &= chk(abs(cos_nes) >= abs(cos_raw) - 1e-3,
+                      f"B24 Muon 更新方向更接近 Nesterov 组合（cos={cos_nes:.3f} vs buf={cos_raw:.3f}）")
+        else:
+            ok &= chk(False, "B24 Muon 更新方向检查（梯度为 0，无法判断）")
+
         head("B2. FFN 结构：必须是 SwiGLU（含 MoE 专家）")
         # 【第五阶段审计 P14】上游 Qwen2MLP / Qwen2_5_VLMLP /
         # Qwen2MoeRoutedExpertMLP / Qwen2MoeSharedExpertMLP 全部是

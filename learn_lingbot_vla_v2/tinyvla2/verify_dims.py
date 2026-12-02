@@ -37,7 +37,8 @@ UPSTREAM_V2 = {
     "chunk_size": (50, "LingbotVLAConfig.chunk_size 默认 50"),
     "max_state_dim": (55, "robotwin.yaml: max_state_dim 55 (v1 是 32)"),
     "max_action_dim": (55, "robotwin.yaml: max_action_dim 55 (v1 是 32)"),
-    "padded_dim": (16, "pad_and_concat: arm 补到 14 + effector 2"),
+    # 【第十阶段修复 P0-3】上游 v2 joints 三段：arm14 + end14 + effector2 = 30
+    "padded_dim": (30, "pad_and_concat: arm(14) + end 占位(14) + effector(2)"),
     "real_action_dim": (14, "joint_mask 为 True 的数量"),
     "prefix_len": (225, "153 视觉（含 boundary）+ 72 语言"),
     "suffix_len": (51, "1 state + 50 action"),
@@ -130,8 +131,10 @@ def main() -> int:
     ok &= check(int(jm1.sum()) == cfg.real_action_dim,
                 f"每步 joint_mask True 数 = {int(jm1.sum())}", f"应为 {cfg.real_action_dim}")
     ok &= check(not bool(jm1[12]) and not bool(jm1[13]), "joint_mask[12:14]=False（arm padding）")
-    ok &= check(bool(jm1[14]) and bool(jm1[15]), "joint_mask[14:16]=True（effector）")
-    ok &= check(bool(jm[:, 12:14].logical_not().all()) and bool(jm[:, 14:16].all()),
+    # 【第十阶段修复 P0-3】上游真实布局：effector 在 [28:30]，[14:28] 是 end 占位
+    ok &= check(bool(jm1[28]) and bool(jm1[29]), "joint_mask[28:30]=True（effector）")
+    ok &= check(not bool(jm1[14:28].any()), "joint_mask[14:28]=False（end.position 占位）")
+    ok &= check(bool(jm[:, 12:14].logical_not().all()) and bool(jm[:, 28:30].all()),
                 "各 chunk 步的 mask 一致（原版用 repeat 构造）")
 
     # 【第六阶段审计 P19】M-RoPE 检查

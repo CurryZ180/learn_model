@@ -123,8 +123,8 @@ Beta(1.5, 1.0) 的均值是 `1.5/2.5 = 0.6`，**偏向取较大的 t**。
 | chunk_size | 50 | 一次预测 50 步动作 |
 | **suffix 长度** | **51** | 1 (state) + 50 (action) |
 | **序列总长** | **315** | 264 + 51 |
-| max_state_dim | 32 | 不足补零 |
-| max_action_dim | 32 | 不足补零 |
+| max_state_dim | 75 | 不足补零（yaml 覆盖值，非 argument 默认 32） |
+| max_action_dim | 75 | 不足补零（yaml 覆盖值，非 argument 默认 32） |
 | 关节声明维度 | arm.position:14, effector.position:2 | `robotwin_load20000h.yaml` joints |
 | 数据实际维度 | arm 12, effector 2 | `assets/norm_stats/robotwin_50.json` |
 | 拼接后向量长度 | **16** | arm 补到 14 + effector 2 |
@@ -144,13 +144,13 @@ Beta(1.5, 1.0) 的均值是 `1.5/2.5 = 0.6`，**偏向取较大的 t**。
 |---|---|---|
 | `images` | **(B, 3, 256, 1176)** | patch 序列，**不是原始图像** |
 | `img_masks` | (B, 3) | 相机是否有效（缺相机时 False） |
-| `state` | (B, 32) | 16 拼接维 + 16 padding |
-| `actions` | (B, 50, 32) | chunk × (16 拼接维 + 16 padding) |
+| `state` | (B, 75) | 16 拼接维 + 59 padding |
+| `actions` | (B, 50, 75) | chunk × (16 拼接维 + 59 padding) |
 | `lang_tokens` | (B, 72) | 指令 token |
 | `lang_masks` | (B, 72) | padding 为 False |
-| `joint_mask` | (B, 32) | 中间**带空洞**：`[T×12, F×2, T×2, F×18]` |
-| `x_t` / `u_t` / `v_t` | (B, 50, 32) | 带噪动作 / 目标速度 / 预测速度 |
-| `loss` | (B, 50, 32) → mean | 逐元素 L1 |
+| `joint_mask` | (B, 75) | 中间**带空洞**：`[T×12, F×2, T×2, F×59]` |
+| `x_t` / `u_t` / `v_t` | (B, 50, 75) | 带噪动作 / 目标速度 / 预测速度 |
+| `loss` | (B, 50, 75) → mean | 逐元素 L1（只在 joint_mask 的真实 14 维上取平均） |
 
 ### 3.3 双流结构（这两个宽度**故意不同**）
 
@@ -212,7 +212,7 @@ LeRobot 原始 item
   ├─ 2) action -= state      可选（robotwin 里是 False）
   ├─ 3) normalizer.normalize  bounds_99: (x-q01)/(q99-q01)*2-1 → [-1,1]
   ├─ 4) pad_and_concat       各关节补到 joints_max_dim 后拼接
-  ├─ 5) prepare_state/action 补到 max_state_dim=32 / max_action_dim=32
+  ├─ 5) prepare_state/action 补到 max_state_dim=75 / max_action_dim=75
   ├─ 6) prepare_images       resize_with_pad → 224×224
   └─ 7) prepare_language     tokenize，前面加 <bos>，补到 72
 ```
@@ -816,6 +816,59 @@ Qwen2.5-VL vision 不是纯全局注意力，而是 **window + full 混合**：
 ✓ 与坐标独立核对一致
 ✓ B13 窗口注意力 vs 全注意力输出不同（0.1110）
 ```
+
+---
+
+## 8.12 第十阶段修复：v1 的 max dims、图像归一化、tokenizer 确定性
+
+### P0：max_state_dim / max_action_dim 由 32 改为 75
+
+**九轮审计都漏了这一点。** 之前用的是 `arguments.py` 的 **argument 默认值 32**，
+但 robotwin 实际使用的 `configs/vla/robotwin_load20000h.yaml:32-33` 覆盖为 **75**，
+`Training_Config.md:37-38/111-112` 也写 75，全部 4 个 v1 配置都是 75。
+`models/auto.py:94-96` 把 yaml 值赋给 config，用于构造
+`state_proj` / `action_in_proj` / `action_out_proj`。
+
+| 项 | 修复前 | 修复后（= 上游） |
+|---|---|---|
+| `max_state_dim` | 32 | **75** |
+| `max_action_dim` | 32 | **75** |
+| `state` / `actions` | (B,32) / (B,50,32) | (B,75) / (B,50,75) |
+
+> 教训：核对配置要追到**实际生效的那一层**（命令行 > yaml > 代码默认值）。
+
+### P1：补齐 image_processor 的 rescale / normalize
+
+上游图像进 `image_processor` 会做 `do_rescale(÷255)` + `do_normalize`。
+教学版之前直接把 `[0,1]` 原值送进 Conv3d。现已补齐：
+
+```python
+# Qwen2.5-VL-3B-Instruct/preprocessor_config.json
+IMAGE_MEAN = (0.48145466, 0.4578275, 0.40821073)
+IMAGE_STD  = (0.26862954, 0.26130258, 0.27577711)
+```
+
+### P1：tokenizer 改为确定性哈希
+
+原用 Python 内建 `hash()`，默认启用 `PYTHONHASHSEED` 随机化 ——
+**同一文本在不同进程得到不同 token id**（训练与推理分进程会对不上）。
+已改为 `zlib.crc32`，跨进程稳定。
+
+### P2：把「视觉修正项」从死声明变成真实现
+
+原注释声称图像会给 delta 加视觉修正项，但 `_make_images` 只是 state 的确定性函数，
+视觉与 state 完全冗余。现在合成数据带一个**独立于 state** 的 `visual_cue`，
+以 0.08 的小系数进入 delta，并把线索编码进图像斑块亮度 —— 视觉真正携带额外信息。
+
+### P2：norm_stats 改用上游的直方图分位数
+
+上游用 5000-bin 直方图 + `searchsorted`（`utils/normalize.py:139-150`），
+教学版原用 `np.quantile` 精确分位数。已改为同一算法。
+
+### P2：sincos 的逆变换与适用范围
+
+补 `unnormalize` 的 `atan2(sin, cos)`；并加「sincos 只能用于
+`observation.state.*`」的校验（与上游 `transform.py` 一致）。
 
 ---
 

@@ -35,8 +35,9 @@ UPSTREAM = {
     "num_image_tokens": (192, "3 相机 x 64"),
     "tokenizer_max_length": (72, "robotwin_load20000h.yaml: tokenizer_max_length"),
     "chunk_size": (50, "arguments.py: chunk_size 默认 50"),
-    "max_state_dim": (32, "arguments.py: max_state_dim 默认 32"),
-    "max_action_dim": (32, "arguments.py: max_action_dim 默认 32"),
+    # 【第十阶段修复 P0-1】robotwin_load20000h.yaml:33 实际覆盖为 75（非 argument 默认 32）
+    "max_state_dim": (75, "robotwin_load20000h.yaml:33 max_state_dim=75"),
+    "max_action_dim": (75, "robotwin_load20000h.yaml:32 max_action_dim=75"),
     "padded_dim": (16, "pad_and_concat: arm 补到 14 + effector 2"),
     "real_action_dim": (14, "joint_mask 为 True 的维度数（arm 的 [12:14] 是 padding）"),
     "prefix_len": (264, "192 视觉 + 72 语言"),

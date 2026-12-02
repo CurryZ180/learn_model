@@ -20,6 +20,8 @@
 
 from __future__ import annotations
 
+import zlib
+
 import json
 import math
 from dataclasses import dataclass
@@ -81,6 +83,32 @@ class Normalizer:
         return value
 
 
+def _hist_quantile(x: np.ndarray, q: float, num_bins: int = 5000) -> list:
+    """直方图分位数，逐行对应上游 `lingbotvla/utils/normalize.py:139-150`。
+
+    【第十阶段修复 P2】上游不是用 `np.quantile` 的精确分位数，而是：
+        1) 每维在 [min-1e-10, max+1e-10] 上建 5000 个 bin
+        2) 统计直方图，cumsum
+        3) searchsorted(cumsum, q*N) 取 bin 左边界
+    教学版之前用精确分位数，数值略有偏差。这里改为与上游同一算法。
+    """
+    x = np.asarray(x)
+    if x.ndim == 1:
+        x = x[:, None]
+    n, d = x.shape
+    lo = x.min(axis=0) - 1e-10
+    hi = x.max(axis=0) + 1e-10
+    out = []
+    for i in range(d):
+        edges = np.linspace(lo[i], hi[i], num_bins + 1)
+        hist, _ = np.histogram(x[:, i], bins=edges)
+        cumsum = np.cumsum(hist)
+        idx = int(np.searchsorted(cumsum, q * n))
+        idx = min(idx, num_bins)
+        out.append(float(edges[idx]))
+    return out
+
+
 def compute_norm_stats(actions: np.ndarray, states: np.ndarray) -> dict:
     """生成与上游 norm_stats json 同结构的统计量。
 
@@ -91,10 +119,10 @@ def compute_norm_stats(actions: np.ndarray, states: np.ndarray) -> dict:
         return {
             "mean": x.mean(axis=0).tolist(),
             "std": x.std(axis=0).tolist(),
-            "q01": np.quantile(x, 0.01, axis=0).tolist(),
-            "q99": np.quantile(x, 0.99, axis=0).tolist(),
-            "q02": np.quantile(x, 0.02, axis=0).tolist(),
-            "q98": np.quantile(x, 0.98, axis=0).tolist(),
+            "q01": _hist_quantile(x, 0.01),
+            "q99": _hist_quantile(x, 0.99),
+            "q02": _hist_quantile(x, 0.02),
+            "q98": _hist_quantile(x, 0.98),
             "min": x.min(axis=0).tolist(),
             "max": x.max(axis=0).tolist(),
         }
@@ -182,6 +210,23 @@ def to_patch_sequence(img: torch.Tensor, cfg: TinyVLAConfig) -> torch.Tensor:
     return patches
 
 
+# 【第十阶段修复 P1-1】图像归一化参数，来自上游 image_processor 的 preprocessor_config：
+#   Qwen2.5-VL-3B-Instruct/preprocessor_config.json
+#       image_mean = [0.48145466, 0.4578275, 0.40821073]
+#       image_std  = [0.26862954, 0.26130258, 0.27577711]
+# 上游流程：uint8 图 -> do_rescale(÷255) -> do_normalize((x-mean)/std)。
+# 教学版输入已是 [0,1] float，故只需 do_normalize。
+IMAGE_MEAN = (0.48145466, 0.4578275, 0.40821073)
+IMAGE_STD = (0.26862954, 0.26130258, 0.27577711)
+
+
+def normalize_image(img: torch.Tensor, mean=IMAGE_MEAN, std=IMAGE_STD) -> torch.Tensor:
+    """(3,H,W) [0,1] -> (x-mean)/std，等价上游 image_processor 的 do_normalize。"""
+    m = torch.tensor(mean, dtype=img.dtype).view(3, 1, 1)
+    s = torch.tensor(std, dtype=img.dtype).view(3, 1, 1)
+    return (img - m) / s
+
+
 def prepare_images(images: list[torch.Tensor], cfg: TinyVLAConfig, pad_value: float = 0.0):
     """多相机图像 → (n_cam, 256, 1176) patch 序列 + (n_cam,) mask。
 
@@ -196,6 +241,8 @@ def prepare_images(images: list[torch.Tensor], cfg: TinyVLAConfig, pad_value: fl
             masks.append(False)
         else:
             resized = resize_with_pad(img, cfg.image_size, cfg.image_size, pad_value)
+            # 【P1-1】补齐上游 image_processor 的 do_normalize（含 pad 像素）
+            resized = normalize_image(resized)
             out.append(to_patch_sequence(resized, cfg))
             masks.append(True)
     return torch.stack(out, dim=0), torch.tensor(masks, dtype=torch.bool)
@@ -204,6 +251,16 @@ def prepare_images(images: list[torch.Tensor], cfg: TinyVLAConfig, pad_value: fl
 # ==========================================================================
 # 3) 语言预处理
 # ==========================================================================
+def _det_hash(text: str) -> int:
+    """确定性字符哈希（【第十阶段修复 P1-2】）。
+
+    原实现用 Python 内建 `hash()`，它对 str 默认启用 PYTHONHASHSEED 随机化，
+    导致同一文本在**不同进程**里得到不同 token id —— 训练与推理分进程时会对不上。
+    这里改用 zlib.crc32，跨进程、跨机器完全确定。
+    """
+    return zlib.crc32(text.encode("utf-8"))
+
+
 class SimpleTokenizer:
     """极简"分词器"：按字符 hash 到 vocab 空间。
 
@@ -229,7 +286,7 @@ class SimpleTokenizer:
             text = p if p.startswith("<bos>") else f"<bos>{p}"
             text = text if text.endswith("\n") else f"{text}\n"
             tokens = [self.BOS] + [
-                (hash(ch) % (self.vocab_size - 2)) + 2 for ch in text[5:]
+                (_det_hash(ch) % (self.vocab_size - 4)) + 2 for ch in text[5:]
             ]
             tokens = tokens[: self.max_length]              # 截断
             ids[i, : len(tokens)] = torch.tensor(tokens, dtype=torch.long)
@@ -244,9 +301,12 @@ class SimpleTokenizer:
 class SynthEpisode:
     """一段"演示轨迹"：观测 → 动作 chunk。"""
     images: list[torch.Tensor]   # num_cameras 张 (3, H, W)
-    state: np.ndarray            # (14,) 真实 state
-    actions: np.ndarray          # (chunk_size, 14) 真实 action
+    state: np.ndarray            # padded 后的 state
+    actions: np.ndarray          # (chunk_size, padded_dim) 真实 action
     task: str
+    # 【第十阶段修复 P2-7】视觉线索：一个**独立于 state** 的小量，用来让图像
+    # 真正携带额外信息（否则图像只是 state 的确定性函数，视觉编码器形同虚设）。
+    visual_cue: np.ndarray | None = None
 
 
 class SyntheticVLADataset(Dataset):
@@ -329,6 +389,12 @@ class SyntheticVLADataset(Dataset):
         delta[12:14] = 0.0                          # padding 位不产生运动
         delta[14:16] = 0.3 * (1.0 - state[14:16])   # 夹爪趋向闭合
 
+        # 【P2-7】视觉线索：独立随机量（不在 state 里），给 delta 加一个**小**修正项。
+        # 这样图像真正携带 state 之外的信息，"规律 2"不再是死声明；
+        # 系数 0.08 远小于主项 0.35，保证 state 仍占主导、CPU 上仍好收敛。
+        visual_cue = rng.uniform(-1, 1, size=4).astype(np.float32)
+        delta[:4] += 0.08 * visual_cue
+
         t = np.linspace(0, 1, cfg.chunk_size, dtype=np.float32)[:, None]
         actions = (state[None, :] + t * delta[None, :]).astype(np.float32)
 
@@ -344,10 +410,15 @@ class SyntheticVLADataset(Dataset):
             state=state,
             actions=actions,
             task="pick up the object and place it in the box",
+            visual_cue=visual_cue,
         )
 
-    def _make_images(self, state: np.ndarray) -> list:
-        """按需生成 3 张相机图像（每张 3x224x224）。"""
+    def _make_images(self, state: np.ndarray, visual_cue=None) -> list:
+        """按需生成 3 张相机图像（每张 3x224x224）。
+
+        【P2-7】除 state 决定的斑块位置外，额外把视觉线索编码进斑块亮度，
+        使图像携带 state 之外的信息。
+        """
         cfg = self.cfg
         imgs = []
         for cam in range(cfg.num_cameras):
@@ -361,7 +432,9 @@ class SyntheticVLADataset(Dataset):
             cx = float(state[cam * 2] * 0.35 + 0.5)
             cy = float(state[cam * 2 + 1] * 0.35 + 0.5)
             blob = torch.exp(-(((xx - cx) ** 2 + (yy - cy) ** 2) / 0.01))
-            base[0] = blob
+            # 视觉线索编码进斑块亮度（每相机取对应分量）
+            cue = 0.0 if visual_cue is None else float(visual_cue[cam % len(visual_cue)])
+            base[0] = blob * (1.0 + 0.25 * cue)
             base[1] = yy * 0.3
             base[2] = xx * 0.3
             imgs.append(base)
@@ -409,7 +482,8 @@ class SyntheticVLADataset(Dataset):
         # ---- 4) 图像：按需生成 → 转 patch 序列 → 缓存 ----
         # 缓存的是 (3, 256, 1176) 的 patch 序列，每样本约 3.4MB
         if idx not in self._image_cache:
-            self._image_cache[idx] = prepare_images(self._make_images(ep.state), cfg)
+            self._image_cache[idx] = prepare_images(
+                self._make_images(ep.state, ep.visual_cue), cfg)
         images, img_masks = self._image_cache[idx]
 
         # ---- 5) 语言 ----

@@ -76,8 +76,8 @@ def main() -> int:
     head("4) Tensor Shape 检查")
     shapes = {
         "images": ((2, 3, 256, 1176), tuple(batch["images"].shape)),
-        "state": ((2, 32), tuple(batch["state"].shape)),
-        "actions": ((2, 50, 32), tuple(batch["actions"].shape)),
+        "state": ((2, cfg.max_state_dim), tuple(batch["state"].shape)),
+        "actions": ((2, cfg.chunk_size, cfg.max_action_dim), tuple(batch["actions"].shape)),
         "prefix_len": (264, cfg.prefix_len),
         "suffix_len": (51, cfg.suffix_len),
         "total_len": (315, cfg.total_seq_len),
