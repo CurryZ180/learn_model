@@ -122,6 +122,19 @@ class TinyVLA2Config:
     # ---------------- v2 关键变化 4：vlm_causal ----------------
     vlm_causal: bool = True
 
+    # ---------------- v2 关键变化 4b：vision boundary tokens ----------------
+    # 【第八阶段修复 P0】LingbotVLAV2Config 默认开启
+    #   configuration_lingbot_vla.py:191  kwargs.setdefault("qwen3vl_use_vision_boundaries", True)
+    #   modeling_lingbot_vla_v2.py:543-562 每张图前后各插 1 个 vision_start/vision_end token
+    #       img_chunks = cat([start_emb, img_emb, end_emb], dim=2)
+    #       image_token_len = num_patch + 2
+    # robotwin yaml 未覆盖 -> 默认 True 生效。
+    # 因此上游真实每相机 token = 49 + 2 = 51，prefix = 3*51 + 72 = 225，total = 276。
+    # 之前教学版漏算这 6 个 token（219/270），属数据维度偏差。
+    vision_boundaries: bool = True
+    vision_start_token_id: int = 1     # 复用 vocab 内的特殊 id（教学版词表是合成的）
+    vision_end_token_id: int = 2
+
     # ---------------- v2 关键变化 5：M-RoPE（多模态 3D RoPE）----------------
     # 【第六阶段审计 P19】上游 v2 用 `apply_mrope`
     # （modeling_lingbot_vla_v2.py:275-277）：
@@ -132,12 +145,6 @@ class TinyVLA2Config:
     # 由 Qwen3-VL 的 get_rope_index 生成。这就是 Qwen-VL 系列的 M-RoPE。
     # 教学版此前用普通 1D RoPE，属机制缺失。
     #
-    # mrope_section：沿 head_dim 把频段切成 3 段，第 i 段用第 i%3 个位置通道。
-    #   上游 Qwen2.5-VL 公开配置为 [16,24,24]（和为 head_dim/2 = 64，head_dim=128）。
-    #   ⚠️ 证据不足：Qwen3-VL-4B 的确切 section 值需 transformers 4.57.3 的
-    #   qwen3_vl 源码确认，本机为 4.51.3 无法读取。这里**保留同一比例**
-    #   16:24:24 并按本教学版 head_dim(16)/2=8 缩放到 (2,3,3)。
-    #   若日后确认具体值，只需改这一项。
     # 【第七阶段审计 P20】已由真实源码确认（transformers v4.57.3 的
     # modeling_qwen3_vl.py 与 Qwen3-VL-4B config.json）：
     #   rope_scaling = {"mrope_interleaved": true, "mrope_section": [24,20,20]}
@@ -149,9 +156,10 @@ class TinyVLA2Config:
     #       freqs_t[..., idx] = freqs[dim, ..., idx]
     # 本教学版 head_dim=32 => head_dim/2=16，按 24:20:20 缩放为 (6,5,5)（和=16）。
     mrope_section: tuple = (6, 5, 5)   # = [24,20,20] * 16/64
-    mrope_interleaved: bool = True
     rope_theta: float = 5_000_000.0    # 上游 5000000
     use_mrope: bool = True
+    # 注：【第八阶段】删除了 mrope_interleaved 配置项 —— 它声明后无任何代码读取，
+    # Qwen3-VL 固定用 interleaved，留一个无效开关只会误导（见 AUDIT8 §2【P6】）。
 
     # ---------------- 模型容量（可缩放） ----------------
     # 比例严格对齐上游（第七阶段 P20）：
@@ -206,7 +214,7 @@ class TinyVLA2Config:
 
     @property
     def patch_flat_dim(self) -> int:
-        """3 * 2 * 14 * 14 = 1176，与 v1 相同（Qwen3-VL 的 patch 布局未变）。"""
+        """3 * 2 * 16 * 16 = 1536（Qwen3-VL patch_size=16；v1 才是 1176）。"""
         return (self.vision_in_channels * self.temporal_patch_size
                 * self.patch_size * self.patch_size)
 
@@ -215,8 +223,14 @@ class TinyVLA2Config:
         return self.num_patches // (self.spatial_merge ** 2)
 
     @property
+    def tokens_per_camera_total(self) -> int:
+        """每相机实际占用的 token 数（含 boundary tokens）。"""
+        return self.tokens_per_camera + (2 if self.vision_boundaries else 0)
+
+    @property
     def num_image_tokens(self) -> int:
-        return self.num_cameras * self.tokens_per_camera
+        """视觉部分总 token 数（含 boundary）。"""
+        return self.num_cameras * self.tokens_per_camera_total
 
     @property
     def prefix_len(self) -> int:
@@ -245,15 +259,25 @@ class TinyVLA2Config:
 
 
 # 上游 v2 的真实宽度/深度（Qwen3-VL-4B + 32 头 expert），仅用于 shape 对照
+# 【第八阶段修复 P4】之前这里混用了 v1/Qwen2.5-VL 的数值：
+#   vlm_ffn 11008（Qwen2.5-VL）应 9728（Qwen3-VL-4B text_config.intermediate_size）
+#   vision_hidden 1280（Qwen2.5-VL）应 1024（Qwen3-VL-4B vision_config.hidden_size）
+#   且缺 expert_ffn / head 维度，导致 match_dims 下 expert q 输出只有 256（应 4096）。
 MATCH_DIMS_V2 = dict(
-    vlm_hidden=2560,
+    vlm_hidden=2560,            # Qwen3-VL-4B text_config.hidden_size
     vlm_layers=36,
-    vlm_ffn=11008,
-    expert_hidden=768,
+    vlm_ffn=9728,               # Qwen3-VL-4B text_config.intermediate_size
+    expert_hidden=768,          # LingbotVLAV2Config.expert_hidden_size
     expert_layers=36,
-    vision_hidden=1280,
-    vision_layers=24,
+    expert_ffn=2752,            # LingbotVLAV2Config.expert_intermediate_size
+    vision_hidden=1024,         # Qwen3-VL-4B vision_config.hidden_size
+    vision_layers=24,           # Qwen3-VL-4B vision_config.depth
     vocab_size=151936,
+    vlm_head_dim=128,           # Qwen3-VL-4B text_config.head_dim
+    action_head_dim=128,        # LingbotVLAV2Config.action_head_dim
+    vision_num_heads=16,        # Qwen3-VL-4B vision_config.num_heads
+    rope_theta=5_000_000.0,
+    mrope_section=(24, 20, 20), # Qwen3-VL-4B rope_scaling.mrope_section
 )
 
 

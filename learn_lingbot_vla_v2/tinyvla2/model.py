@@ -273,6 +273,8 @@ class MoEFFN(nn.Module):
         cfg = self.cfg
         orig_shape = hidden_states.shape
         d = orig_shape[-1]
+        # per-sequence 均衡损失需要知道 batch 维（上游 seq_lengths=[N//B]*B）
+        n_seq = orig_shape[0] if hidden_states.dim() >= 2 else 1
         flat = hidden_states.reshape(-1, d)               # (N, D)，兼容 2D/3D 输入
 
         # 细节 1：fp32 算 gate，避免 bf16 下 top-k 翻转
@@ -322,12 +324,25 @@ class MoEFFN(nn.Module):
             log_z = torch.logsumexp(router_logits, dim=-1)
             aux = aux + cfg.router_z_loss_coeff * (log_z ** 2).mean()
         if cfg.sequence_wise_loss_coeff > 0:
-            # 序列级均衡：每个专家分到的 token 比例偏离均匀时惩罚
-            counts = torch.zeros(self.num_experts, device=flat.device)
-            for k in range(self.top_k):
-                counts.scatter_add_(0, selected[:, k], torch.ones_like(selected[:, k], dtype=torch.float))
-            frac = counts / (flat.shape[0] * self.top_k)
-            aux = aux + cfg.sequence_wise_loss_coeff * (frac * self.num_experts - 1).pow(2).mean()
+            # 【第八阶段修复 T6】改成上游 DeepSeek-V3 的 per-sequence 形式。
+            # 依据 lingbotvla/ops/triton_moe_loss.py:401-425 的 triton_sequence_wise_balance_loss：
+            #   P_i = 段内 sigmoid 概率（按行归一化）的均值   -> [S, E]
+            #   f_i = 段内 top-k 命中的 token 比例            -> [S, E]
+            #   loss = mean_over_segments( sum_i f_i * P_i )
+            # 默认 sequence_wise_mode="per_sequence"：每 B 条样本各算一段。
+            # 之前教学版用的是「全 batch 计数方差」，既非同一数值也非同一梯度语义。
+            S = n_seq
+            per = flat.shape[0] // S
+            probs = scores / (scores.sum(dim=-1, keepdim=True) + 1e-20)   # (N, E) 行归一
+            # P_i: 段内均值
+            P = probs.reshape(S, per, self.num_experts).mean(dim=1)       # (S, E)
+            # f_i: 段内 top-k 命中比例（无梯度）
+            with torch.no_grad():
+                hit = torch.zeros(flat.shape[0], self.num_experts, device=flat.device)
+                hit.scatter_(1, selected, 1.0)
+                f = hit.reshape(S, per, self.num_experts).mean(dim=1)     # (S, E)
+            per_seg = (f * P).sum(dim=-1)                                 # (S,)
+            aux = aux + cfg.sequence_wise_loss_coeff * per_seg.mean()
         return out, aux
 
 
@@ -372,9 +387,14 @@ class VisionEncoder(nn.Module):
             _VisionBlock(h, cfg.vision_num_heads, cfg.vision_head_dim)
             for _ in range(cfg.vision_layers)
         ])
-        # 上游 Qwen3VLVisionPatchMerger：LayerNorm(h*m*m) -> Linear -> GELU -> Linear
+        # 【第八阶段修复 P0】上游 Qwen3VLVisionPatchMerger 主实例用 use_postshuffle_norm=False
+        # （modeling_qwen3_vl.py:585-587），此时：
+        #   self.norm = nn.LayerNorm(config.hidden_size)      # ← 单 patch 的 hidden，非 4*hidden
+        #   x = self.norm(x).view(-1, hidden_size)            # 先按 patch norm，再拼接
+        # 之前教学版写成 LayerNorm(h*m*m) 并放在 view 之后，等价于上游的
+        # use_postshuffle_norm=True 分支（那是 deepstack merger 才用的），语义不对。
         m = cfg.spatial_merge
-        self.merge_norm = nn.LayerNorm(h * m * m, eps=1e-6)
+        self.merge_norm = nn.LayerNorm(h, eps=1e-6)
         self.merge_proj = nn.Sequential(
             nn.Linear(h * m * m, h * m * m),
             nn.GELU(),
@@ -449,10 +469,10 @@ class VisionEncoder(nn.Module):
         for blk in self.blocks:
             x = blk(x, cos=cos, sin=sin)
 
-        # merger：LayerNorm(h*m*m) -> Linear -> GELU -> Linear
+        # merger：先 per-patch LayerNorm(hidden) -> 再拼接 4 个 -> Linear -> GELU -> Linear
         m = cfg.spatial_merge
+        x = self.merge_norm(x)                                   # (n, num_patch, h) 按 patch norm
         x = x.view(n_img, (side // m) ** 2, m * m * cfg.vision_hidden)
-        x = self.merge_norm(x)
         return self.merge_proj(x)
 
 
@@ -553,7 +573,7 @@ class JointBlockV2(nn.Module):
     """一层联合注意力。
 
     与 v1 教学版的区别：
-      * v1: 两路共用同一组 num_heads/head_dim（16×128），拼接后直接算注意力。
+      * v1: 两路共用同一组 num_heads/head_dim，拼接后直接算注意力。
       * 【审计修正 P3】上游 `cat(dim=1)` 的隐含前提是两路 (num_heads, head_dim)
         完全相等（q 形状 (B,L,H,D)，只有 L 维可不同）。原教学版曾让 VLM=16、
         expert=32，再把 VLM 线性投影到 32 头硬拼——那是教学版自己发明的层，
@@ -571,7 +591,7 @@ class JointBlockV2(nn.Module):
         assert H == cfg.vlm_num_heads and D == cfg.vlm_head_dim
         inner = H * D
 
-        # ---- VLM 流：16 头 → 投影到 32 头的空间 ----
+        # ---- VLM 流：与 expert 同为 32 头（Qwen3-VL 与 v2 配置一致）----
         self.vlm_n1 = RMSNorm(cfg.vlm_hidden, cfg.rms_norm_eps)
         # 【第七阶段审计 P20】Qwen3-VL-4B 的 attention_bias=False
         # （config.json text_config.attention_bias=false）=> q/k/v/o 全部无 bias
@@ -579,6 +599,18 @@ class JointBlockV2(nn.Module):
         self.vlm_k = nn.Linear(cfg.vlm_hidden, cfg.vlm_num_kv_heads * D, bias=cfg.vlm_attn_bias)
         self.vlm_v = nn.Linear(cfg.vlm_hidden, cfg.vlm_num_kv_heads * D, bias=cfg.vlm_attn_bias)
         self.vlm_o = nn.Linear(inner, cfg.vlm_hidden, bias=cfg.vlm_attn_bias)
+        # 【第八阶段修复 P0】Qwen3-VL 特有：对 q/k **按 head_dim 做 RMSNorm**，再施加 RoPE。
+        # 依据（三处互证）：
+        #   transformers v4.57.3 modeling_qwen3_vl.py:410-413
+        #       self.q_norm = Qwen3VLTextRMSNorm(self.head_dim, eps=...)
+        #       self.k_norm = Qwen3VLTextRMSNorm(self.num_key_value_heads * 0?, eps=...)
+        #   :428-429
+        #       query_states = self.q_norm(q_proj(x).view(hidden_shape)).transpose(1,2)
+        #       key_states   = self.k_norm(k_proj(x).view(hidden_shape)).transpose(1,2)
+        #   仓库内 qwen3vl_in_vla.py:185-186 同样如此。
+        # 注意：这是 Qwen3-VL 相对 Qwen2.5-VL 的架构新增（v1 没有），不能类推。
+        self.vlm_q_norm = RMSNorm(D, cfg.rms_norm_eps)
+        self.vlm_k_norm = RMSNorm(D, cfg.rms_norm_eps)
         self.vlm_n2 = RMSNorm(cfg.vlm_hidden, cfg.rms_norm_eps)
         # 【第五阶段审计 P14】SwiGLU（上游 Qwen2MLP）
         self.vlm_mlp = SwiGLU(cfg.vlm_hidden, cfg.vlm_ffn, bias=False)
@@ -626,8 +658,9 @@ class JointBlockV2(nn.Module):
         qv = kv = vv = qe = ke = ve = None
         if vlm_x is not None:
             n1v = self.vlm_n1(vlm_x)
-            qv = self.vlm_q(n1v).view(b, lv, H, D)
-            kv = self.vlm_k(n1v).view(b, lv, cfg.vlm_num_kv_heads, D)
+            # 【第八阶段修复 P0】q/k 投影后先按 head_dim 做 RMSNorm（Qwen3-VL 特有）
+            qv = self.vlm_q_norm(self.vlm_q(n1v).view(b, lv, H, D))
+            kv = self.vlm_k_norm(self.vlm_k(n1v).view(b, lv, cfg.vlm_num_kv_heads, D))
             vv = self.vlm_v(n1v).view(b, lv, cfg.vlm_num_kv_heads, D)
         if exp_x is not None:
             n1e = self.exp_n1(exp_x, time_cond)
@@ -713,18 +746,26 @@ class TinyVLA2(nn.Module):
         return (t * 0.999 + 0.001).to(torch.float32)
 
     def embed_prefix(self, images, img_masks, lang_tokens, lang_masks):
-        """(b,3,256,1176) → (b, 264, H)。
+        """(b,3,196,1536) → (b, 225, H)（含每相机 2 个 vision boundary token）。
 
         v2 差异：`vlm_causal: true` 时 att_masks 全 1（因果），否则全 0（双向）。
         """
         cfg = self.cfg
         b, n, npatch, flat = images.shape
-        img_emb = self.vision(images.reshape(b * n, npatch, flat))
-        img_emb = img_emb.view(b, n * cfg.tokens_per_camera, -1)
+        img_emb = self.vision(images.reshape(b * n, npatch, flat))   # (b*n, 49, H)
+        if cfg.vision_boundaries:
+            # 【第八阶段修复 P0】每张图前后各插一个 vision_start / vision_end 嵌入，
+            # 与上游 modeling_lingbot_vla_v2.py:543-562 的 cat([start, img, end]) 一致。
+            start = self.lang_embed(torch.full((b * n, 1), cfg.vision_start_token_id,
+                                               device=images.device, dtype=torch.long))
+            end = self.lang_embed(torch.full((b * n, 1), cfg.vision_end_token_id,
+                                             device=images.device, dtype=torch.long))
+            img_emb = torch.cat([start, img_emb, end], dim=1)        # (b*n, 51, H)
+        img_emb = img_emb.view(b, n * cfg.tokens_per_camera_total, -1)
         lang_emb = self.lang_embed(lang_tokens)
         embs = torch.cat([img_emb, lang_emb], dim=1)
 
-        img_masks_rep = img_masks.unsqueeze(-1).expand(-1, -1, cfg.tokens_per_camera).reshape(b, -1)
+        img_masks_rep = img_masks.unsqueeze(-1).expand(-1, -1, cfg.tokens_per_camera_total).reshape(b, -1)
         pad_masks = torch.cat([img_masks_rep, lang_masks], dim=1)
 
         # ★ v2 的 vlm_causal：prefix 内也因果
@@ -780,12 +821,22 @@ class TinyVLA2(nn.Module):
             counter = 0
             parts = []
             for _cam in range(cfg.num_cameras):
+                # 【第八阶段修复 P0】boundary token 在 get_rope_index 里按"文本段"计数：
+                #   vision_start 紧邻 image_token 之前，属于前一个文本段；
+                #   vision_end 属于后一个文本段。
+                # 单图情形下：start 占 1 个位置，图像 49 个（h/w 网格），end 再占 1 个。
+                if cfg.vision_boundaries:
+                    parts.append(torch.full((1, 1), counter, dtype=torch.long, device=dev).expand(3, -1))
+                    counter += 1
                 # 单帧：t 恒 0；h/w 为 merge 后网格坐标
                 t_idx = torch.zeros(gh * gw, dtype=torch.long, device=dev)
                 h_idx = torch.arange(gh, device=dev).view(-1, 1).expand(gh, gw).reshape(-1)
                 w_idx = torch.arange(gw, device=dev).view(1, -1).expand(gh, gw).reshape(-1)
                 parts.append(torch.stack([t_idx + counter, h_idx + counter, w_idx + counter], 0))
                 counter += max(1, gh, gw)
+                if cfg.vision_boundaries:
+                    parts.append(torch.full((1, 1), counter, dtype=torch.long, device=dev).expand(3, -1))
+                    counter += 1
             # 文本：线性位置，3 通道相同
             nt = cfg.tokenizer_max_length
             tp = torch.arange(nt, dtype=torch.long, device=dev) + counter

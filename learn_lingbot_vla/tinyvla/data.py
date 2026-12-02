@@ -99,11 +99,14 @@ def compute_norm_stats(actions: np.ndarray, states: np.ndarray) -> dict:
             "max": x.max(axis=0).tolist(),
         }
 
+    # 【第八阶段修复 P0】earlier 版本这里取 [12:14]，但那是 arm 的 padding 列（恒 0），
+    # 真实 effector 在 [14:16]。取错列会导致归一化把恒定 0 映射成常数 -1，
+    # 模型学到的"夹爪"通道是死值。见 AUDIT8 报告 §1【v1-A】。
     return {
         "action.arm.position": _stats(actions[:, :12]),
-        "action.effector.position": _stats(actions[:, 12:14]),
+        "action.effector.position": _stats(actions[:, 14:16]),
         "observation.state.arm.position": _stats(states[:, :12]),
-        "observation.state.effector.position": _stats(states[:, 12:14]),
+        "observation.state.effector.position": _stats(states[:, 14:16]),
     }
 
 
@@ -379,13 +382,14 @@ class SyntheticVLADataset(Dataset):
         #   effector:  2 维数据 → normalize → 已是 2 维
         #   拼接     → 16 维，其中 [12:14] 是 arm 的 padding 零
         a_arm = self.normalizer.normalize(ep.actions[:, :12], "action.arm.position")
-        a_eff = self.normalizer.normalize(ep.actions[:, 12:14], "action.effector.position")
+        # 【第八阶段修复 P0】真实 effector 在 [14:16]（[12:14] 是 arm padding）
+        a_eff = self.normalizer.normalize(ep.actions[:, 14:16], "action.effector.position")
         actions = np.concatenate(
             [a_arm, np.zeros((cfg.chunk_size, 2), dtype=np.float32), a_eff], axis=1
         )                                                          # (50, 16)
 
         s_arm = self.normalizer.normalize(ep.state[:12], "observation.state.arm.position")
-        s_eff = self.normalizer.normalize(ep.state[12:14], "observation.state.effector.position")
+        s_eff = self.normalizer.normalize(ep.state[14:16], "observation.state.effector.position")
         state = np.concatenate([s_arm, np.zeros(2, dtype=np.float32), s_eff], axis=0)  # (16,)
 
         # ---- 2) pad 到 max_state_dim / max_action_dim（上游 prepare_state/action）----

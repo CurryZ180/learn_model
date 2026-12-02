@@ -100,6 +100,21 @@ def main() -> int:
         ok &= chk(tuple(s_emb.shape) == (2, 51, cfg.expert_hidden),
                   f"embed_suffix → {tuple(s_emb.shape)}", "suffix = 1 state + 50 action")
 
+    # 【第八阶段修复】数据管线的语义自洽性：effector 通道必须来自真实夹爪数据、
+    # 不能是常数。此前 compute_norm_stats 从 arm padding 列 [12:14] 取统计量，
+    # 导致 [14:16] 通道恒定 -1（模型在学常数）。这条断言防止该 bug 复发。
+    eff_actions = batch["actions"][:, :, 14:16]
+    eff_states = batch["state"][:, 14:16]
+    ok &= chk(eff_actions.std().item() > 1e-3,
+              f"effector 动作通道有变化（std={eff_actions.std().item():.4f}）",
+              "若为 0 说明统计量取错列、通道被归一化成常数")
+    ok &= chk(eff_states.std().item() > 1e-3,
+              f"effector state 通道有变化（std={eff_states.std().item():.4f}）")
+    # joint_mask 必须恰好点亮 [0:12] ∪ [14:16]，[12:14] 为 False
+    jm0 = batch["joint_mask"][0]
+    ok &= chk(bool(jm0[:12].all()) and not bool(jm0[12:14].any()) and bool(jm0[14:16].all()),
+              "joint_mask 布局 = [0:12]True + [12:14]False + [14:16]True")
+
     head("6) 核心计算机制：注意力掩码语义")
     P, S = 4, 5
     pad = torch.ones(1, P + S, dtype=torch.bool)

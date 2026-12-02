@@ -175,6 +175,16 @@ def main() -> int:
     ok &= chk(tuple(a1.shape) == (2, cfg.chunk_size, cfg.max_action_dim),
               f"输出 {tuple(a1.shape)}")
     ok &= chk(torch.allclose(a1, a2), "推理确定性（同 noise 同输出）")
+    # 【第八阶段修复 P7】此前只测"两次相同输入输出一致"，无法发现 cache 实现错误。
+    # 补一条真正的数值对照：cache 路径 vs 每步全量重算路径。
+    with torch.no_grad():
+        a_full = model.sample_actions(batch["images"], batch["img_masks"], batch["state"],
+                                      batch["lang_tokens"], batch["lang_masks"],
+                                      noise=noise, use_cache=False)
+    d_cache = (a1 - a_full).abs().max().item()
+    ok &= chk(d_cache < 1e-4,
+              f"KV cache 与全量重算数值等价（max|diff|={d_cache:.2e}）",
+              "cache 路径必须与逐步全量前向给出相同动作")
 
     head("9) 笔记本资源占用")
     mem = rss_gb()

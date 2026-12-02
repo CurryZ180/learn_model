@@ -107,7 +107,7 @@ def main() -> int:
     moe_1x = MoEFFN(cfg2)
     moe_1x.load_state_dict(moe.state_dict())
     out_1x, _ = moe_1x(hidden)
-    ratio = (out - out).abs().mean().item()  # 占位，避免 lint
+    ratio = 0.0  # 【第八阶段】原为恒零占位表达式，改为显式常量
     # 只比较 routed 部分（去掉 shared）：用 4x 与 1x 的输出差异间接判断
     diff = (out - out_1x).abs().mean().item()
     print(f"  scaling=4.0 与 scaling=1.0 的输出差异 = {diff:.4f}")

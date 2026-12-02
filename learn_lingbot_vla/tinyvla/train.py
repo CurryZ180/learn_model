@@ -124,19 +124,12 @@ def train(
     print(f"[model] 参数量={count_params(model)/1e6:.2f}M  "
           f"prefix={cfg.prefix_len} suffix={cfg.suffix_len} 总长={cfg.total_seq_len}")
 
-    # ---- 3) 优化器（上游 build_optimizer：vit 与其它参数分不同 lr）----
-    vit_params = [p for n, p in model.named_parameters() if n.startswith("vision.")]
-    other_params = [p for n, p in model.named_parameters() if not n.startswith("vision.")]
-    optimizer = torch.optim.AdamW(
-        [{"params": vit_params, "lr": cfg.lr * 0.5}, {"params": other_params, "lr": cfg.lr}],
-        weight_decay=0.01,
-    )
-    # ---- 4) lr 调度（上游默认 constant + warmup）----
-    warmup = max(1, cfg.max_steps // 20)
-    scheduler = torch.optim.lr_scheduler.LambdaLR(
-        optimizer,
-        lambda s: min(1.0, (s + 1) / warmup),   # 线性 warmup 后恒定
-    )
+    # ---- 3) 优化器（【第八阶段修复】与上游一致：单组、统一 lr、无 vit 分组）----
+    # 上游 tasks/vla/train_lingbotvla.py 的 get_param_groups 定义了但**从未被调用**，
+    # build_optimizer 对所有参数使用同一 lr、weight_decay=1e-2（optim/optimizer.py:134-140）。
+    optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=1e-2)
+    # ---- 4) lr 调度（上游 robotwin 配置 constant，lr_warmup_ratio 默认 0）----
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda s: 1.0)
 
     loss_file = out / "loss.jsonl"
     loss_file.unlink(missing_ok=True)

@@ -31,14 +31,15 @@ UPSTREAM_V2 = {
     "patch_flat_dim": (1536, "3*2*16*16 = 1536"),
     "num_cameras": (3, "robotwin.yaml: top / wrist_left / wrist_right"),
     "tokens_per_camera": (49, "224/16=14 -> 196 patch / 4 = 49"),
-    "num_image_tokens": (147, "3 x 49"),
+    # 【第八阶段修复 P0】含每相机 2 个 vision boundary token：3 x (49+2) = 153
+    "num_image_tokens": (153, "3 x (49+2)（含 vision_start/end boundary token）"),
     "tokenizer_max_length": (72, "robotwin.yaml: tokenizer_max_length"),
     "chunk_size": (50, "LingbotVLAConfig.chunk_size 默认 50"),
     "max_state_dim": (55, "robotwin.yaml: max_state_dim 55 (v1 是 32)"),
     "max_action_dim": (55, "robotwin.yaml: max_action_dim 55 (v1 是 32)"),
     "padded_dim": (16, "pad_and_concat: arm 补到 14 + effector 2"),
     "real_action_dim": (14, "joint_mask 为 True 的数量"),
-    "prefix_len": (219, "147 视觉 + 72 语言"),
+    "prefix_len": (225, "153 视觉（含 boundary）+ 72 语言"),
     "suffix_len": (51, "1 state + 50 action"),
     "num_denoise_steps": (10, "LingbotVLAConfig.num_steps"),
     "vlm_num_heads": (32, "Qwen3-VL-4B text_config.num_attention_heads=32"),
@@ -160,6 +161,20 @@ def main() -> int:
         pos3d = model._build_mrope_position_ids(batch["img_masks"], _pp, _se[1])
     ok &= check(tuple(pos3d.shape) == (3, 2, cfg.total_seq_len),
                 f"3D position_ids {tuple(pos3d.shape)}", f"= (3, B, {cfg.total_seq_len})")
+
+    # 【第八阶段修复】新增结构性断言，覆盖此前只靠注释声明的机制
+    b0 = model.blocks[0]
+    ok &= check(hasattr(b0, "vlm_q_norm") and hasattr(b0, "vlm_k_norm"),
+                "P0 Qwen3-VL 的 q_norm / k_norm 存在")
+    ok &= check(tuple(b0.vlm_q_norm.weight.shape) == (cfg.vlm_head_dim,),
+                f"q_norm 归一化维度 = {tuple(b0.vlm_q_norm.weight.shape)}",
+                f"= head_dim {cfg.vlm_head_dim}（上游 Qwen3VLTextRMSNorm(head_dim)）")
+    ok &= check(tuple(model.vision.merge_norm.normalized_shape) == (cfg.vision_hidden,),
+                f"P0 merger LayerNorm 维度 = {tuple(model.vision.merge_norm.normalized_shape)}",
+                f"= 单 patch hidden {cfg.vision_hidden}（上游 use_postshuffle_norm=False）")
+    ok &= check(cfg.vision_boundaries and cfg.prefix_len == 225,
+                f"P0 vision boundary tokens 已启用（prefix={cfg.prefix_len}）",
+                "每相机 49+2=51")
     with torch.no_grad():
         acts = model.sample_actions(batch["images"], batch["img_masks"], batch["state"],
                                     batch["lang_tokens"], batch["lang_masks"])
@@ -207,11 +222,25 @@ def main() -> int:
     import numpy as np
     from .data import NormalizerV2
     v = np.full(12, 100.0)
+    clipped = None
+    woclip = None
     for t in ("bounds_99", "bounds_99_woclip"):
         nn = NormalizerV2(ds.norm_stats, {"action.arm.position": t})
         out = nn.normalize(v, "action.arm.position")
         print(f"  {t:20s} 输入 100 → 输出范围 [{out.min():.2f}, {out.max():.2f}]")
-    print("  ↑ v2 用 woclip，极端动作不再被压平到 1.5")
+        if t == "bounds_99":
+            clipped = out
+        else:
+            woclip = out
+    # 【第八阶段修复 P7】原来这里只 print 不判定，clamp 实现被破坏也会显示 ✅。
+    # 现在改成硬断言：bounds_99 必须被夹到 ±1.5，woclip 必须不被夹。
+    ok &= check(bool(np.all(np.abs(clipped) <= 1.5 + 1e-6)),
+                f"bounds_99 确实 clamp 到 ±1.5（实测 max|out|={np.abs(clipped).max():.3f}）")
+    ok &= check(bool(np.all(np.abs(woclip) > 1.5)),
+                f"bounds_99_woclip 不 clamp（实测 max|out|={np.abs(woclip).max():.3f}）",
+                "若相等说明 woclip 被误实现成了 clamp")
+    ok &= check(not np.allclose(clipped, woclip),
+                "两者行为确实不同（不是同一个实现）")
 
     if args.show_diff:
         print()

@@ -73,7 +73,14 @@ class Muon(torch.optim.Optimizer):
                 if "buf" not in state:
                     state["buf"] = torch.zeros_like(g)
                 buf = state["buf"]
-                buf.mul_(mom).add_(g)
+                # 【第八阶段修复 T3】上游 muon_nesterov=True（robotwin_dist_muon.yaml:71，
+                # optimizer.py:311 默认 True）：muon.py:380-384
+                #     buf.lerp_(grad, 1-momentum)
+                #     update = grad.lerp(buf, momentum)     ← Nesterov
+                # 等价展开：buf = momentum*buf + (1-momentum)*grad;
+                #           update = momentum*update_buf + (1-momentum)*grad
+                prev = buf.clone()
+                buf.lerp_(g, 1 - mom)
                 if g.ndim == 2 and min(g.shape) >= 8:
                     # 2D 且不太小的矩阵：Newton-Schulz 正交化更新
                     # 【第七阶段审计 P23】上游默认 adjust_lr_fn="match_rms_adamw"
@@ -82,7 +89,9 @@ class Muon(torch.optim.Optimizer):
                     # 教学版此前用的是 "original" 模式 scale = sqrt(fan_out/fan_in)，
                     # 两者不同，属实现偏差，已按上游改正。
                     fan_out, fan_in = g.shape[0], g.shape[1]
-                    update = zeropower_via_newtonschulz5(buf) * (
+                    # Nesterov: update = momentum*buf + (1-momentum)*grad
+                    nes = mom * buf + (1 - mom) * g
+                    update = zeropower_via_newtonschulz5(nes) * (
                         0.2 * max(fan_out, fan_in) ** 0.5)
                 else:
                     update = buf
@@ -93,19 +102,23 @@ class Muon(torch.optim.Optimizer):
 
 
 def build_optimizer(model: torch.nn.Module, lr: float, name: str = "muon"):
-    """按参数类型分组：2D 权重用 muon 语义，向量/标量用 AdamW 更稳。"""
+    """按参数类型分组：2D 权重用 muon 语义，向量/标量用 AdamW。
+
+    【第八阶段修复 T2】此前返回 `opts` 与 `opt_list` **两套独立 optimizer**，
+    `opts` 从未被使用，白白多分配一份 momentum buffer。现在只构造一次。
+    【第八阶段修复 T4】weight_decay 改为 0（上游 arguments.py:270-272 默认 0，
+    robotwin yaml 未覆盖；之前写成 0.01 引入上游没有的 L2）。
+    """
     matrix, vector = [], []
     for p in model.parameters():
         if not p.requires_grad:
             continue
         (matrix if p.ndim >= 2 else vector).append(p)
     if name == "muon":
-        return [
-            Muon(matrix, lr=lr),
-            torch.optim.AdamW(vector, lr=lr, weight_decay=0.01),
-        ], [Muon(matrix, lr=lr), torch.optim.AdamW(vector, lr=lr, weight_decay=0.01)]
-    opt = torch.optim.AdamW(list(model.parameters()), lr=lr, weight_decay=0.01)
-    return opt, [opt]
+        return [Muon(matrix, lr=lr, weight_decay=0.0),
+                torch.optim.AdamW(vector, lr=lr, weight_decay=0.0)]
+    opt = torch.optim.AdamW(list(model.parameters()), lr=lr, weight_decay=0.0)
+    return [opt]
 
 
 # ==========================================================================
@@ -213,17 +226,20 @@ def train(preset: str = "tiny", steps: int | None = None, batch_size: int | None
     print(f"[model] vlm_causal={cfg.vlm_causal} adanorm_time={cfg.adanorm_time}")
     print(f"[model] vlm {cfg.vlm_num_heads}头 / expert {cfg.action_num_attention_heads}头（v2 拆开了）")
 
-    opts, opt_list = build_optimizer(model, cfg.lr, optimizer)
-    # cosine 衰减到 lr_min（v2 用 cosine，v1 用 constant）
-    lr_min = cfg.lr * 0.5
+    opt_list = build_optimizer(model, cfg.lr, optimizer)
+    # 【第八阶段修复 T1】上游用 CombinedOptimizer 把多个内层 optimizer 当作一个，
+    # 其 param_groups 汇总所有内层组（optim/optimizer.py:203-208），
+    # 因此 LR 调度器覆盖**全部**参数组。之前只对 opt_list[0]（Muon 组）建调度器，
+    # 导致所有 1D 参数（norm/bias）的 lr 恒为初值、不随 cosine 衰减。
+    # 这里对每个内层 optimizer 各建一个同参数调度器，等价于上游语义。
+    # 【第八阶段修复】上游 lr_warmup_ratio 默认 0（arguments.py:359-362），
+    # 之前教学版自造了 5% warmup，已移除。
+    lr_min = cfg.lr * 0.5      # robotwin: lr 1e-4 -> lr_min 5e-5
+    import math
     def lr_lambda(step):
-        warm = max(1, cfg.max_steps // 20)
-        if step < warm:
-            return (step + 1) / warm
-        prog = (step - warm) / max(1, cfg.max_steps - warm)
-        import math
+        prog = min(1.0, step / max(1, cfg.max_steps))
         return lr_min / cfg.lr + (1 - lr_min / cfg.lr) * 0.5 * (1 + math.cos(math.pi * prog))
-    scheduler = torch.optim.lr_scheduler.LambdaLR(opt_list[0], lr_lambda)
+    schedulers = [torch.optim.lr_scheduler.LambdaLR(o, lr_lambda) for o in opt_list]
 
     loss_file = out / "loss.jsonl"
     loss_file.unlink(missing_ok=True)
@@ -242,7 +258,8 @@ def train(preset: str = "tiny", steps: int | None = None, batch_size: int | None
         grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0).item()
         for o in opt_list:
             o.step()
-        scheduler.step()
+        for sch in schedulers:
+            sch.step()
         for o in opt_list:
             o.zero_grad()
 
@@ -251,7 +268,7 @@ def train(preset: str = "tiny", steps: int | None = None, batch_size: int | None
 
         if step % log_every == 0 or step == 1:
             recent = sum(running[-log_every:]) / len(running[-log_every:])
-            cur_lr = scheduler.get_last_lr()[0]
+            cur_lr = schedulers[0].get_last_lr()[0]
             rec = {"step": step, "loss": round(recent, 4), "aux": round(aux.item(), 6),
                    "grad_norm": round(grad_norm, 4), "lr": cur_lr, "step_time": round(dt, 3)}
             history.append(rec)

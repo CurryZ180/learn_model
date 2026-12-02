@@ -108,8 +108,9 @@ class TinyVLAConfig:
 
     # ---------------- 训练超参 ----------------
     batch_size: int = 4
-    lr: float = 1e-3
-    max_steps: int = 200
+    # 【第八阶段修复】上游 robotwin_load20000h.yaml:34 lr: 1.0e-4，constant 调度
+    lr: float = 1e-4
+    max_steps: int = 600   # 上游 lr 更小，教学版用更多步数换取可见收敛
     seed: int = 0
     time_alpha: float = 1.5       # sample_beta(1.5, 1.0)
     time_beta: float = 1.0
@@ -187,6 +188,9 @@ class TinyVLAConfig:
 
 
 # 上游 LingBot-VLA-4B 的真实宽度/深度，用于 shape 对照（CPU 上不训练）
+# 【第八阶段修复 P4】补上 head_dim=128 与 vision_mlp_intermediate。
+# 之前漏了 head_dim，导致 match_dims 预设下 head_dim 仍是 tiny 的 16，
+# q_proj 输出只有 256（应 2048），"与上游相同的 shape 对照"名不副实。
 MATCH_DIMS = dict(
     vlm_hidden=2048,
     vlm_layers=36,
@@ -197,6 +201,8 @@ MATCH_DIMS = dict(
     vision_hidden=1280,
     vision_layers=32,
     vocab_size=151936,
+    head_dim=128,               # = 2048/16（上游 q_proj 输出 2048 == hidden）
+    vision_mlp_intermediate=3420,   # 上游 vision intermediate_size
 )
 
 

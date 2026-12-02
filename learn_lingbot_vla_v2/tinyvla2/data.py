@@ -27,7 +27,7 @@
 3. **v2 还有 bounds_98 / minmax 的 _woclip 变体，以及 `std`、`sincos`**
    `sincos` 只允许用于 state（把角度转成 cos/sin，避免 ±π 处不连续）。
 
-数据维度与 v1 相同（robotwin）：图像 224/patch14/merge2 → 64 token/相机。
+数据维度与 v1 相同（robotwin）：图像 224/patch16/merge2 → 49 token/相机。
 """
 
 from __future__ import annotations
@@ -153,7 +153,8 @@ def resize_with_pad(img: torch.Tensor, height: int, width: int, pad_value: float
 
 
 def to_patch_sequence(img: torch.Tensor, cfg: TinyVLA2Config) -> torch.Tensor:
-    """(3,224,224) → (256, 1176)，与 Qwen3-VL 的 image processor 输出一致。"""
+    """(3,224,224) → (196, 1536)，与 Qwen3-VL 的 image processor 输出一致
+    （patch_size=16：224/16=14 → 196 patch；每 patch 3*2*16*16=1536）。"""
     # 【复审修正 P9】与 v1 同步：改为真实 Qwen image_processor 的 2×2 分组顺序。
     # 依据 transformers Qwen2VLImageProcessor._preprocess:114-125 的
     # transpose(0,3,6,4,7,2,1,5,8)，输出为 [0,1,16,17,2,3,18,19,...]。
@@ -187,7 +188,7 @@ def to_patch_sequence(img: torch.Tensor, cfg: TinyVLA2Config) -> torch.Tensor:
     patches = patches.reshape(side * side, cfg.vision_in_channels, p, p)
     # temporal 维复制：Conv3d 的 kernel 第二维是 temporal_patch_size
     patches = patches.unsqueeze(1).expand(-1, cfg.temporal_patch_size, -1, -1, -1)
-    # 展平成 (256, C*temporal*p*p) = (256, 1176)，与 Conv3d 输入顺序一致
+    # 展平成 (num_patch, C*temporal*p*p)，与 Conv3d 输入顺序一致
     patches = patches.permute(0, 2, 1, 3, 4).reshape(side * side, cfg.patch_flat_dim)
     return patches
 

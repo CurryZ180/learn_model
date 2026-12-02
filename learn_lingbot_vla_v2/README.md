@@ -658,6 +658,75 @@ v1 早就有，v2 一直缺失。现实现 `build_prefix_cache` / `predict_veloc
 
 ---
 
+## 6.98 第八阶段修复：独立审计发现的 4 项实质缺陷
+
+> 第七阶段自评 99 分后，第八阶段用 3 个独立审计员 + 主审复核重新核查，
+> 确认 **4 项实质缺陷**。本轮全部修复。
+
+### P0-1：缺失 Qwen3-VL 的 q_norm / k_norm
+
+Qwen3-VL 相对 Qwen2.5-VL 的架构新增：对 q/k **按 head_dim 做 RMSNorm**，再施加 RoPE。
+
+```python
+# transformers v4.57.3 modeling_qwen3_vl.py:410-413, 428-429
+self.q_norm = Qwen3VLTextRMSNorm(self.head_dim, eps=...)
+query_states = self.q_norm(self.q_proj(x).view(hidden_shape)).transpose(1, 2)
+```
+
+教学版已补 `vlm_q_norm` / `vlm_k_norm`（`RMSNorm(head_dim)`）。
+**v1 没有此设计**（Qwen2.5-VL），所以只影响 v2 —— 又一次「跨代差异」。
+
+### P0-2：vision boundary tokens 漏算（prefix 219 → 225）
+
+`LingbotVLAV2Config` 默认 `qwen3vl_use_vision_boundaries=True`
+（`configuration_lingbot_vla.py:191`），每张图前后各插 1 个 vision_start/end token：
+
+```
+每相机 49 + 2 = 51 → 3 相机 = 153 → prefix = 153+72 = 225 → total = 276
+```
+
+M-RoPE 位置也相应调整：boundary token 在 `get_rope_index` 里按文本段计数
+（start 紧邻图像前、end 紧随图像后）。
+
+### P0-3：PatchMerger 的 LayerNorm 维度
+
+上游主 merger 用 `use_postshuffle_norm=False`（`modeling_qwen3_vl.py:585-587`）：
+```python
+self.norm = nn.LayerNorm(config.hidden_size)   # 单 patch 的 hidden，不是 4*hidden
+x = self.norm(x).view(-1, hidden_size)         # 先按 patch norm，再拼接
+```
+教学版此前是「先拼 512 维再 LN(512)」，等价于 deepstack 才用的 `True` 分支。
+已改为 per-patch `LN(hidden)`。实测该差异影响输出量级的 47%。
+
+### P1：训练管线三处偏差
+
+| 项 | 之前 | 修复后（上游依据） |
+|---|---|---|
+| LR scheduler | 只对 Muon 组建 `LambdaLR` | 每个内层 optimizer 各建一个 → 覆盖全部参数组（上游 `CombinedOptimizer.param_groups` 汇总） |
+| optimizer 构造 | 返回两套独立 optimizer（`opts` 从未使用） | 只构造一次 |
+| Nesterov | `buf = m*buf + g` 后直接正交化 | `buf.lerp_(g,1-m)`; `update = m*buf+(1-m)*g`（`muon_nesterov=True` 默认） |
+| weight_decay | 0.01 | **0**（`arguments.py:270-272` 默认 0） |
+| warmup | 自造 5% | **无**（`lr_warmup_ratio` 默认 0） |
+| seq-wise 均衡损失 | batch-global 计数方差 | **per-sequence** `mean(Σ f_i·P_i)`（DeepSeek-V3 形式，`triton_moe_loss.py:401-425`） |
+
+### P2：MATCH_DIMS_V2 与注释残留
+
+`MATCH_DIMS_V2` 之前混用了 Qwen2.5-VL 的数值，已改为 Qwen3-VL-4B 真实值：
+`vlm_ffn 9728`（原 11008）、`vision_hidden 1024`（原 1280）、
+补 `expert_ffn 2752` / `vlm_head_dim 128` / `mrope_section (24,20,20)` / `rope_theta 5e6`。
+
+同时清理了 8 处旧维度注释（1176/264/256/「16 头」等）和死配置 `mrope_interleaved`。
+
+### 自检补强
+
+| 脚本 | 新增断言 |
+|---|---|
+| `verify_dims` | 归一化 clamp 从「只 print」改为**硬断言**；新增 q_norm/k_norm 存在性、merger LN 维度、boundary token 数 |
+| `regression` | KV cache 增加**cache vs 全量重算**数值对照（原仅测确定性） |
+| `moe_check` | 移除恒零占位表达式 |
+
+---
+
 ## 7. 代码地图：v2 教学版 ↔ 上游 v2
 
 | 教学版 | 上游 v2 | 说明 |
