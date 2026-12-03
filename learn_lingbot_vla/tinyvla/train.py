@@ -41,8 +41,8 @@ def compute_loss(model: TinyVLA, batch: dict, loss_type: str = "l1"):
             losses = losses[:, :, :action_dim]
         loss_vla = losses.mean()
 
-    即：**只在真实动作维度上取平均**，padding 维（14~31）不参与 loss。
-    这一点很关键——否则 padding 的 18 个零会让 loss 看起来"虚低"。
+    即：**只在真实动作维度上取平均**，padding 维（14~74）不参与 loss。
+    这一点很关键——否则 padding 的 61 个零会让 loss 看起来"虚低"。
     """
     losses = model(
         images=batch["images"],

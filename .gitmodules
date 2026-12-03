@@ -1,0 +1,6 @@
+[submodule "vla/SO-ARM100"]
+	path = vla/SO-ARM100
+	url = https://github.com/TheRobotStudio/SO-ARM100.git
+[submodule "vla/microVLA"]
+	path = vla/microVLA
+	url = https://github.com/KhushiJ2911/microVLA.git

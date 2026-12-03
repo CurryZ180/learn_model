@@ -10,9 +10,9 @@ v1 → v2 的关键变化（本文件逐条标注）
 | 动作专家 FFN | MLP | **MoE（32 专家 / top-4）** | 稀疏化，容量↑ 算力近似不变 |
 | 路由激活 | — | **sigmoid** | `router_activation: "sigmoid"` |
 | 时间注入 | 拼进 action token | **AdaRMSNorm（adanorm_time）** | 时间进入每层 LayerNorm |
-| 归一化类型 | `bounds_99`（裁剪到±1.5） | **`bounds_99_woclip`（不裁剪）** | 见下 |
+| 归一化类型 | `bounds_99`（**不裁剪**） | **`bounds_99_woclip`（不裁剪）** | v2 的 `bounds_99` 才裁剪，见下 |
 | norm_type 形态 | 单个字符串 | **按关节配置的 list** | 每关节可不同 |
-| 动作维度 | 32 | **55** | 见下 |
+| 动作维度 | 75 | **55** | 见下 |
 | VLM 因果性 | 双向 | **`vlm_causal: true`** | prefix 也改因果 |
 | 损失 | L1_fm | L1_fm（相同） | flow matching 数学不变 |
 | 优化器 | adamw | **muon** | |
@@ -126,7 +126,12 @@ class TinyVLA2Config:
     use_shared_expert_gate: bool = False
 
     # ---------------- v2 关键变化 3：adanorm_time ----------------
+    # 【第十一阶段修复 P0-2】上游 `final_norm_adanorm` 默认 False
+    #   configuration_lingbot_vla.py:40；robotwin.yaml 未覆盖。
+    # replace_lnorm_with_adanorm 在 False 时只替换 Qwen2RMSNorm 层内 norm，
+    # 最终的 FixQwen2RMSNorm **保持普通 RMSNorm**（不带 time cond）。
     adanorm_time: bool = True
+    final_norm_adanorm: bool = False
 
     # ---------------- v2 关键变化 4：vlm_causal ----------------
     vlm_causal: bool = True
@@ -271,7 +276,7 @@ class TinyVLA2Config:
     def joint_layout(self) -> list:
         """各关节在拼接向量中的 (起始位置, 真实维度)，用于构造 joint_mask。
 
-        robotwin → [(0, 12), (14, 2)]，与 v1 相同。
+        robotwin → [(0, 12), (14, 0), (28, 2)]（end.position 只占位、无真实数据）。
         """
         layout, start = [], 0
         data = dict(self.joint_data_dims)

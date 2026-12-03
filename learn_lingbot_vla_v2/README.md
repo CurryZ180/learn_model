@@ -20,9 +20,9 @@
 | 路由激活 | — | **sigmoid** | 比 softmax 更适合 top-k 稀疏 |
 | 路由均衡 | — | **无损失均衡**（correction bias） | 避免 token 全挤到少数专家 |
 | 时间注入 | 拼进 action token | **AdaRMSNorm**（`adanorm_time`） | 时间进入**每一层** |
-| 归一化 | `bounds_99`（clamp ±1.5） | **`bounds_99_woclip`**（不裁剪） | 极端动作不被压平 |
+| 归一化 | `bounds_99`（**不裁剪**） | **`bounds_99_woclip`**（不裁剪，且 v2 的 `bounds_99` 才 clamp ±1.5） | 按关节配置、极端动作不被压平 |
 | `norm_type` 形态 | 单字符串 | **按关节的 list** | 每个关节可不同 |
-| `max_state/action_dim` | 32 | **55** | 跨机器人统一动作空间 |
+| `max_state/action_dim` | 75 | **55** | 跨机器人统一动作空间 |
 | VLM 注意力 | 双向 | **`vlm_causal: true`** | 与自回归底座一致 |
 | 优化器 | adamw | **muon** | 2D 权重正交化更新 |
 | lr 调度 | constant | **cosine → lr_min** | |
@@ -49,15 +49,15 @@ losses = F.l1_loss(u_t, v_t, reduction="none")     # loss_type == "L1_fm"
 注意力掩码规则、`make_att_2d_masks` 的 `cumsum` 技巧、Beta(1.5,1.0) 时间采样，
 在 v2 里全部适用，不需要重学。**
 
-数据维度也基本没变（robotwin 配置）：
+但**视觉侧不再是 v1 的 Qwen2.5-VL，数据维度也随之变化**（Qwen3-VL-4B）：
 
 ```
-224×224 图 → patch 14 → 256 patch/相机 → 每个 patch 展平 1176 维
-          → spatial merge 2×2 → 64 token/相机 × 3 相机 = 192
-加语言 72 = prefix 264；加 state 1 + action 50 = suffix 51；总长 315
+224×224 图 → patch 16 → 196 patch/相机 → 每个 patch 展平 1536 维
+          → spatial merge 2×2 → 49 token/相机，加 2 个 boundary token = 51
+3 相机 = 153；加语言 72 = prefix 225；加 state 1 + action 50 = suffix 51；总长 276
 ```
 
-**唯一变的是 `max_state_dim` / `max_action_dim`：32 → 55。**
+**维度变化：`max_state_dim` / `max_action_dim` 从 v1 的 75 变为 55。**
 
 ---
 
@@ -86,15 +86,15 @@ max_state_dim: 55
 
 所以教学版严格照抄这个结构：
 - `max_state_dim = max_action_dim = **55**`（张量长度）
-- `padded_dim = **16**`（真正有内容的位数：arm 补到 14 + effector 2）
+- `padded_dim = **30**`（arm 14 + end 占位 14 + effector 2）
 - `real_action_dim = **14**`（`joint_mask` 为 True 的数量）
 
 **`joint_mask` 中间是带空洞的**，这点最容易写错：
 
 ```
-位置:  0...11 | 12 13 | 14 15 | 16 ...... 54
-内容:  arm 12 | pad   | eff 2 | 全是 padding
-mask:  T×12   | F×2   | T×2   | F×39
+位置:  0...11 | 12 13 | 14 ...... 27 | 28 29 | 30 ...... 54
+内容:  arm 12 | pad   | end 占位 14  | eff 2 | 全是 padding
+mask:  T×12   | F×2   | F×14         | T×2   | F×25
 ```
 
 上游 `pad_and_concat` 的构造方式决定了这一点：
@@ -124,8 +124,8 @@ action_head_dim: 128
 前提在 v2 里不成立了**。v2 仍然拼接序列，但两路的 q/k/v/o 都是独立投影，
 各自把宽度映射到注意力空间后再拼。
 
-教学版 `model.py::JointBlockV2` 完整保留了这个结构，并允许
-`vlm_num_heads=16` 与 `action_num_attention_heads=32` 并存。
+教学版 `model.py::JointBlockV2` 完整保留了这个结构；两路头数必须相等
+（`vlm_num_heads == action_num_attention_heads == 32`，这是 `cat(dim=1)` 的硬约束）。
 
 ### 3.2 MoE 动作专家
 
@@ -179,21 +179,23 @@ class AdaRMSNorm(nn.Module):
         nn.init.zeros_(self.beta.weight);  nn.init.zeros_(self.beta.bias)
 ```
 
-**那个初始化细节很关键**：`gamma.weight=0, gamma.bias=1` 让初始时调制等价于恒等。
-如果忘了，加载预训练权重后一开始就会被随机调制破坏。
+**那个初始化细节很关键**：上游注释写 `gamma.bias=1`，但实际代码把
+`gamma.weight/bias`、`beta.weight/bias` **全部置零**（`(1+0)*x+0 == x`），
+初始时调制等价于恒等。如果忘了，加载预训练权重后一开始就会被随机调制破坏。
 
 好处：时间信息进入每一层，扩散模型里这是 DiT 的标准做法，收敛更好。
 
 ### 3.4 `bounds_99_woclip`：不裁剪的归一化
 
-v1 的 `bounds_99`：
+v1 的 `bounds_99`（`transform.py`，**没有 clamp**）：
 
 ```python
 normalized = (x - q01) / (q99 - q01 + 1e-6) * 2 - 1
-normalized = torch.clamp(normalized, min=-1.5, max=1.5)     # ← 裁剪
+# 上游 v1 到此为止，不做裁剪
 ```
 
-v2 的 `bounds_99_woclip`（`transform.py:98-101`）：
+v2 的 `bounds_99` 才在归一化后 `clamp(-1.5, 1.5)`（`transform.py:89-93`）；
+而 v2 默认的 `bounds_99_woclip`（`transform.py:98-101`）：
 
 ```python
 normalized = (x - q01) / (q99 - q01 + 1e-6) * 2 - 1

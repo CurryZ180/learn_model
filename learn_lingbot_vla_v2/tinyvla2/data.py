@@ -14,8 +14,8 @@
    每个关节可以用不同的归一化方式。
 
 2. **新增 `_woclip` 系列：不裁剪**
-   v1 的 bounds_99 会把结果 clamp 到 [-1.5, 1.5]；v2 的 `bounds_99_woclip`
-   **不裁剪**，允许超出 [-1,1]。
+   v1 的 bounds_99 **不裁剪**；v2 的 `bounds_99` 才 clamp 到 [-1.5, 1.5]，
+   而 `bounds_99_woclip` **不裁剪**，允许超出 [-1,1]。
    上游 v2 `transform.py:98-101`：
        elif norm_type == "bounds_99_woclip":
            low  = q01; high = q99
@@ -320,7 +320,7 @@ class SyntheticVLADatasetV2(Dataset):
     """输出键与维度与上游 v2 VLADataset 一致。
 
     与 v1 教学版的区别：
-      * max_state_dim / max_action_dim 是 **55**（v1 是 32）
+      * max_state_dim / max_action_dim 是 **55**（v1 是 75）
       * norm_type 按关节配置，默认 `bounds_99_woclip`
       * joint_mask 只点亮真实 14 维（55 维里其余都是 padding）
     """
@@ -440,7 +440,10 @@ class SyntheticVLADatasetV2(Dataset):
 
         # ---- 图像 ----
         if idx not in self._image_cache:
-            self._image_cache[idx] = prepare_images(self._make_images(ep.state), cfg)
+            # 【第十一阶段修复 P0-1】必须把 visual_cue 编入图像，否则 target 里
+            # `0.08 * visual_cue` 的修正无法从输入观测到（v1 已正确传入）。
+            self._image_cache[idx] = prepare_images(
+                self._make_images(ep.state, ep.visual_cue), cfg)
         images, img_masks = self._image_cache[idx]
 
         lang_tokens, lang_masks = self.tokenizer([ep.task])

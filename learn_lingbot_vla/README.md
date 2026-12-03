@@ -241,9 +241,9 @@ else:
 loss_vla = losses.mean()
 ```
 
-**只在真实动作维度上取平均**。如果忘了这一步、对完整 32 维求均值，
-那 18 个 padding 维恒为 0、loss 恒为 0，会把整体 loss 稀释到只有真实值的
-`14/32 ≈ 44%`——看起来"收敛得很好"，实际模型什么都没学到。
+**只在真实动作维度上取平均**。如果忘了这一步、对完整 75 维求均值，
+那 61 个 padding 维恒为 0、loss 恒为 0，会把整体 loss 稀释到只有真实值的
+`14/75 ≈ 19%`——看起来"收敛得很好"，实际模型什么都没学到。
 
 教学版 `tinyvla/train.py::compute_loss` 保留了这个掩码逻辑。
 
@@ -278,7 +278,7 @@ python -m tinyvla.train --steps 1200 --lr 3e-3 --log-every 100 --out runs/long
 ### 坑 1：`state_proj` 少了 unsqueeze
 
 ```python
-# 错：state (B,32) → state_proj → (B,E)，与 action 的 (B,50,E) 无法 cat
+# 错：state (B,75) → state_proj → (B,E)，与 action 的 (B,50,E) 无法 cat
 state_emb = self.state_proj(state)
 # 对：上游是 state_emb[:, None]，即 (B,1,E)
 state_emb = self.state_proj(state).unsqueeze(1)
@@ -551,7 +551,7 @@ python -m tinyvla.regression
 |---|---|
 | 1 语法 | AST 解析所有源文件 |
 | 2 导入 | 模块可导入 |
-| 3 前向 | 输出形状 `(B,50,32)` |
+| 3 前向 | 输出形状 `(B,50,75)` |
 | 4 Shape | images/state/actions/prefix/suffix/总长/tokens |
 | 5 数据流 | vision→prefix→suffix 逐环节 |
 | 6 注意力掩码 | 三条语义断言 |
@@ -668,7 +668,7 @@ patches = patches.transpose(0, 3, 6, 4, 7, 2, 1, 5, 8)
 | merge 组是否为 2×2 空间相邻 | ✅ 全部 64 组 |
 | **patch 顺序 / merge 分组 / RoPE 坐标三者自洽** | ✅ 完全对应 |
 | 全模块死代码扫描 | ✅ 0 个含参模块未调用 |
-| 端到端 | ✅ loss `(2,50,32)` |
+| 端到端 | ✅ loss `(2,50,75)` |
 
 ### 为什么会有这次翻车
 

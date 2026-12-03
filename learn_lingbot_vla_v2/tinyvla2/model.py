@@ -59,8 +59,9 @@ class AdaRMSNorm(nn.Module):
 
         y = RMSNorm(x) * (1 + gamma(cond)) + beta(cond)
 
-    上游的 DiT 风格初始化：gamma.weight=0, gamma.bias=1 → 初始时等价于恒等调制，
-    这样训练初期不会破坏预训练权重。**这个初始化细节很关键**，容易漏。
+    上游注释虽写 "gamma.bias=1"，但**实际代码把 gamma.weight/bias、beta.weight/bias
+    全部 zero-init**（modeling_lingbot_vla.py:223-227），因此初始时 (1+0)*x+0 = x，
+    等价于恒等调制。**这个初始化细节很关键**，容易漏。
     """
 
     def __init__(self, hidden_size: int, cond_dim: int, eps: float = 1e-6):
@@ -727,7 +728,10 @@ class TinyVLA2(nn.Module):
         self.lang_embed = nn.Embedding(cfg.vocab_size, cfg.vlm_hidden)
         self.blocks = nn.ModuleList([JointBlockV2(cfg) for _ in range(cfg.vlm_layers)])
         self.vlm_norm = RMSNorm(cfg.vlm_hidden, cfg.rms_norm_eps)
-        if cfg.adanorm_time:
+        # 【第十一阶段修复 P0-2】最终 norm 是否带 time cond 由 `final_norm_adanorm`
+        # 决定（上游默认 False）。上游 expert 的最终 norm 是 FixQwen2RMSNorm，
+        # 在 final_norm_adanorm=False 时不会被替换成 AdaRMSNorm。
+        if cfg.adanorm_time and cfg.final_norm_adanorm:
             self.exp_norm = AdaRMSNorm(cfg.expert_hidden, cfg.expert_hidden, cfg.rms_norm_eps)
         else:
             self.exp_norm = RMSNorm(cfg.expert_hidden, cfg.rms_norm_eps)
@@ -885,7 +889,8 @@ class TinyVLA2(nn.Module):
             layer_aux.append(getattr(blk, "_last_aux", vlm_x.new_zeros(())))
         aux = torch.stack(layer_aux).mean() if layer_aux else prefix_embs.new_zeros(())
         vlm_x = self.vlm_norm(vlm_x)
-        exp_x = self.exp_norm(exp_x, time_emb)
+        exp_x = (self.exp_norm(exp_x, time_emb)
+                 if self.cfg.final_norm_adanorm else self.exp_norm(exp_x))
         return vlm_x, exp_x, aux
 
     def forward(self, images, img_masks, state, lang_tokens, lang_masks,
@@ -967,7 +972,8 @@ class TinyVLA2(nn.Module):
             _, exp_x, _ = blk(None, exp_x, full_att_2d, position_ids, time_emb,
                               rope_cos=rope_cos, rope_sin=rope_sin,
                               past_kv=kv, use_cache=True, fill_kv_cache=False)
-        exp_x = self.exp_norm(exp_x, time_emb)
+        exp_x = (self.exp_norm(exp_x, time_emb)
+                 if cfg.final_norm_adanorm else self.exp_norm(exp_x))
         return self.action_out_proj(exp_x[:, -cfg.chunk_size:])
 
     @torch.no_grad()

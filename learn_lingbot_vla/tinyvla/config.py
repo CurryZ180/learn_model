@@ -121,8 +121,9 @@ class TinyVLAConfig:
     time_beta: float = 1.0
 
     @property
-    def proj_width(self) -> str:
-        return "expert_hidden"
+    def proj_width(self) -> int:
+        """上游 `proj_width = qwen_expert_config.hidden_size`（expert 宽度）。"""
+        return self.expert_hidden
 
     # -------- 派生维度（自动算出，用于 shape 自检） --------
     @property
@@ -150,7 +151,7 @@ class TinyVLAConfig:
             action_joints_pad.append(F.pad(torch.ones(真实维), (0, pad_len)))
         所以关节内部为对齐 joints_max_dim 补的零，在 joint_mask 里也是 False。
         robotwin → [(0, 12), (14, 2)]，前 16 位为
-            [T×12, F×2, T×2, F×14]  (后 14 个是 max_action_dim=32 的 padding)
+            [T×12, F×2, T×2, F×14]  (再向后是 max_action_dim=75 的 padding)
         """
         layout, start = [], 0
         data_dims = dict(self.joint_data_dims)
